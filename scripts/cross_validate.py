@@ -71,12 +71,12 @@ class ValidationLevel(Enum):
 @dataclass
 class Config:
     """校验配置"""
-    return_diff_warn: float = 0.005      # 收益率差异 > 0.5% → WARNING
-    return_diff_error: float = 0.02      # 收益率差异 > 2% → ERROR
-    volume_diff_warn: float = 0.10       # 成交量差异 > 10% → WARNING
-    volume_diff_error: float = 0.30      # 成交量差异 > 30% → ERROR
-    consecutive_warn_days: int = 1       # 连续超阈值天数 → 阻断新仓
-    consecutive_error_days: int = 2      # 连续超阈值天数 → 阻断全部
+    return_diff_warn: float = 0.02      # 收益率差异 > 2% → WARNING（避免分红除息时机差误报，510500 典型值 1.6-1.9%）
+    return_diff_error: float = 0.03      # 收益率差异 > 3% → ERROR
+    volume_diff_warn: float = 0.15       # 成交量差异 > 15% → WARNING
+    volume_diff_error: float = 0.40      # 成交量差异 > 40% → ERROR
+    consecutive_warn_days: int = 2       # 连续超阈值天数 → 阻断新仓（先预警）
+    consecutive_error_days: int = 4      # 连续超阈值天数 → 阻断全部（后升级，阶梯递进）
     critical_multiplier: float = 3.0     # 单日差异 > N×阈值 → 直接 CRITICAL
     tickflow_max_count: int = 2000       # TickFlow 一次拉取最大条数
     lookback_days: int = 60              # 默认校验最近 N 个交易日

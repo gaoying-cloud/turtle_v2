@@ -73,6 +73,7 @@ MAX_PORTFOLIO_RISK = float(RISK.get("max_portfolio_risk", 0.20)) # 全账户风�
 MAX_CONSECUTIVE_LOSSES = int(RISK.get("max_consecutive_losses", 8))  # 连续亏损暂停阈值
 PAUSE_DAYS = int(RISK.get("pause_days", 5))                          # 暂停天数
 MAX_5DAY_DRAWDOWN = float(RISK.get("max_5day_drawdown_pct", 0.10))   # 5日回撤暂停阈值
+GLOBAL_PAUSE_DAYS = 5   # 全局熔断天数，对齐回测 turtle_trading._check_5day_drawdown 的硬编码
 
 # S14: 品种权重倍率，与 config.weighting.weight_multipliers 对齐
 WEIGHT_MULTIPLIERS = CONFIG.get("weighting", {}).get("weight_multipliers", {})
@@ -95,6 +96,8 @@ def _default_state() -> dict:
         "half_exit_events": [],
         "paused_until": {},              # S45: 按品种暂停 {symbol: "YYYY-MM-DD"}
         "equity_5day": [],               # S45: 最近5日权益快照 [{date, equity}]
+        "pending_half": {},              # S48: 待执行减半信号账本 {symbol: {signal_date, shares, signal_price}}
+        "pending_add": {},               # S48: 待执行加仓信号账本 {symbol: {signal_date, shares, signal_price, units}}
     }
 
 
@@ -107,6 +110,8 @@ def load_state() -> dict:
         s.setdefault("half_exit_events", [])
         s.setdefault("paused_until", {})     # S45: 按品种暂停
         s.setdefault("equity_5day", [])      # S45: 5日权益快照
+        s.setdefault("pending_half", {})     # S48: 待执行减半信号账本
+        s.setdefault("pending_add", {})      # S48: 待执行加仓信号账本
         for pos in s.get("positions", []):
             if "shares_per_unit" not in pos:
                 pos["shares_per_unit"] = pos.get("shares", 0)
@@ -447,18 +452,26 @@ def record_trade_result(state: dict, sym: str, was_win: bool):
 # ════════════════════════════════════════════════════════════
 
 def _is_symbol_paused(state: dict, sym: str, today: date) -> bool:
-    """检查品种是否在暂停期内。"""
+    """检查品种是否在暂停期内。
+
+    对齐回测解除语义：回测在 today >= until 当天开盘即恢复交易
+    （turtle_trading.py:408），故暂停区间为 [触发日, until)。
+    """
     paused_until = state.get("paused_until", {}).get(sym, "")
     if not paused_until:
         return False
-    return today <= date.fromisoformat(paused_until)
+    return today < date.fromisoformat(paused_until)
 
 
 def _check_5day_drawdown_pause(state: dict, today_equity: float) -> bool:
-    """检查5日滚动回撤是否触发全局暂停。返回 True 表示触发暂停。"""
+    """检查5日滚动回撤是否触发全局暂停。返回 True 表示触发暂停。
+
+    对齐回测 turtle_trading._check_5day_drawdown：保留 6 条快照并对
+    全部条目取峰值（回测对 6 条历史无切片取 max）。
+    """
     snapshots = state.get("equity_5day", [])
     if len(snapshots) >= 5:
-        peak_5d = max(s["equity"] for s in snapshots[-5:])
+        peak_5d = max(s["equity"] for s in snapshots)
         if peak_5d > 0:
             dd = (peak_5d - today_equity) / peak_5d
             if dd >= MAX_5DAY_DRAWDOWN:
@@ -467,19 +480,30 @@ def _check_5day_drawdown_pause(state: dict, today_equity: float) -> bool:
 
 
 def _update_equity_snapshot(state: dict, today_str: str, equity: float):
-    """更新5日权益快照。"""
+    """更新权益快照：同日重复运行覆盖最后一条，窗口保留 6 条。
+
+    此前无条件 append，同日多次运行 run() 会挤出更早交易日，
+    导致回撤峰值被低估（dd 单向漏判）。
+    """
     snapshots = state.get("equity_5day", [])
-    snapshots.append({"date": today_str, "equity": equity})
-    if len(snapshots) > 5:
-        snapshots = snapshots[-5:]
+    if snapshots and snapshots[-1].get("date") == today_str:
+        snapshots[-1] = {"date": today_str, "equity": equity}
+    else:
+        snapshots.append({"date": today_str, "equity": equity})
+    if len(snapshots) > 6:
+        snapshots = snapshots[-6:]
     state["equity_5day"] = snapshots
 
 
 def _enter_pause_for_symbol(state: dict, sym: str, today: date):
-    """品种触发连续亏损暂停。"""
-    from datetime import timedelta
+    """品种触发连续亏损暂停。
+
+    对齐回测 _enter_pause（turtle_trading.py:1049-1050）：暂停即清零
+    连亏计数，暂停结束后需重新累计 MAX_CONSECUTIVE_LOSSES 次才再触发。
+    """
     paused_date = today + timedelta(days=PAUSE_DAYS)
     state.setdefault("paused_until", {})[sym] = paused_date.isoformat()
+    state["consecutive_losses"][sym] = 0
     print(f"  [风控] {sym} 连续亏损达{MAX_CONSECUTIVE_LOSSES}次，暂停至 {paused_date.isoformat()}")
 
 
@@ -575,6 +599,8 @@ def run():
                 "exit_price": float(close),
             })
         elif exit_type == "half":
+            # B10修复: 减半同样仅提示，结算统一走 --settle-half。
+            # 此前 run() 直接减仓+记账，与 full 仅提示不对称，且与 --settle-half 双重记账。
             half_shares = pos["shares"] // 2
             exit_signals.append({
                 "code": sym, "type": "half",
@@ -582,22 +608,24 @@ def run():
                 "entry_price": pos["entry_price"],
                 "exit_price": float(close),
             })
-            # ★★★ 减半闭环：更新持仓状态，标记 half_closed，记录事件 ★★★
-            pos["half_closed"] = True
-            pos["shares"] -= half_shares
-            pnl_half = (float(close) - pos["entry_price"]) * half_shares
-            state.setdefault("half_exit_events", []).append({
-                "symbol": sym, "direction": "long",
-                "entry_date": pos["entry_date"], "exit_date": today_str,
-                "entry_price": pos["entry_price"], "exit_price": float(close),
-                "shares_exited": half_shares, "shares_remaining": pos["shares"],
-                "pnl": round(pnl_half, 2), "was_win": pnl_half > 0,
-                "holding_days": (today - datetime.strptime(pos["entry_date"], "%Y-%m-%d").date()).days,
-            })
+            # S48修复: 待执行减半信号账本（--settle-half 校验并消费）。
+            # 未结算前重复触发时提醒用户记账、勿重复卖出。
+            prev = state.setdefault("pending_half", {}).get(sym)
+            state["pending_half"][sym] = {
+                "signal_date": today_str,
+                "shares": half_shares,
+                "signal_price": float(close),
+            }
+            if prev is not None and prev["signal_date"] != today_str:
+                print(f"  [提示] {sym} 已有未结算减半信号({prev['signal_date']})，"
+                      f"若已卖出请运行 --settle-half 记账，勿重复卖出")
 
     # ══════════════════════════════════════════════════════
-    # 加仓检查（仅对剩余持仓，跳过已触发退出信号的）
+    # 加仓检查（仅记录信号，不修改持仓；结算统一走 --settle-add）
     # ══════════════════════════════════════════════════════
+    # B2/B3/B4修复: 此前加仓信号直接写入 state 且不扣现金，导致 run() 之后
+    # 账目失真、仓位可突破本金。现与回测 broker 对齐——现金不足整单跳过，
+    # 通过的成本占用计入 sim_cash，供后续入场检查先到先得。
     add_actions = []
     exiting_symbols = {e["code"] for e in exit_signals}
     for pos in state["positions"]:
@@ -610,27 +638,53 @@ def run():
         if n is None or n <= 0:
             continue
         high = df["high"].iloc[-1]
+        # S48修复: 本循环须定义 close——此前引用退出循环泄漏的 close
+        # （持仓≥2 时为末位品种的收盘价，成本/现金判断/打印价全部错价）。
+        close = df["close"].iloc[-1]
         if should_add(sym, high, n, pos):
             # V5.16: 加仓股数复用初始 shares_per_unit（对齐策略核心 pos.shares_per_unit）
-            shares = pos.get("shares_per_unit", pos["shares"])
+            # S48修复: min_unit 下限抬升，对齐回测 _check_pyramid 的 min_unit clamp
+            shares = max(MIN_UNIT, pos.get("shares_per_unit", pos["shares"]))
             if shares <= 0:
                 continue
-            # 更新持仓（n_at_entry 保持不变，对齐策略核心）
-            pos["shares"] += shares
-            pos["units"] += 1
-            # T+1 标记
-            state["buy_today"][sym] = True
-            add_actions.append({"symbol": sym, "shares": shares, "units": pos["units"], "price": close})
+            # 触发用当日 high（对齐回测），成本与参考价用当日 close 估算
+            cost = shares * close
+            if sim_cash < cost:
+                print(f"  [风控] {sym} 加仓信号现金不足 (需 {cost:,.0f}，可用 {sim_cash:,.0f})，跳过")
+                continue
+            sim_cash -= cost
+            add_actions.append({"symbol": sym, "shares": shares,
+                                "units": pos["units"] + 1, "price": close})
+            # S48修复: 待执行加仓信号账本（--settle-add 校验并消费），
+            # 防止无信号品种被加仓 / 同一信号重复结算。
+            prev = state.setdefault("pending_add", {}).get(sym)
+            state["pending_add"][sym] = {
+                "signal_date": today_str,
+                "shares": shares,
+                "signal_price": float(close),
+                "units": pos["units"] + 1,
+            }
+            if prev is not None and prev["signal_date"] != today_str:
+                print(f"  [提示] {sym} 已有未结算加仓信号({prev['signal_date']})，"
+                      f"若已买入请运行 --settle-add 记账，勿重复买入")
 
     # ══════════════════════════════════════════════════════
     # S45: 5日回撤全局暂停检查（对齐 turtle_trading._check_5day_drawdown）
     # ══════════════════════════════════════════════════════
+    # B7修复: 快照必须用当日权益（最新收盘价估值），此前用 state 中
+    # 昨天保存的 equity，回撤监控整体错位一天。
+    state["equity"] = market_equity(state, data_cache)
     _update_equity_snapshot(state, today_str, state["equity"])
     global_paused = _check_5day_drawdown_pause(state, state["equity"])
     if global_paused:
-        print(f"  [风控] 5日回撤超{MAX_5DAY_DRAWDOWN*100:.0f}%，全局暂停交易")
-        save_state(state)
-        return
+        # S48修复: 对齐回测——为全部品种写入暂停标记（熔断 GLOBAL_PAUSE_DAYS 天），
+        # 只拦截入场；退出/加仓信号照常打印（回测中暂停仅挡 _check_entry）。
+        # 此前此处直接 return：暂停不持久化（次日反弹即恢复），且吞掉当日平仓信号。
+        for sym in ETFS:
+            state.setdefault("paused_until", {})[sym] = (
+                today + timedelta(days=GLOBAL_PAUSE_DAYS)).isoformat()
+        print(f"  [风控] 5日回撤超{MAX_5DAY_DRAWDOWN*100:.0f}%，全部品种暂停{GLOBAL_PAUSE_DAYS}天"
+              f"（仅拦截入场，退出/加仓信号照常）")
 
     # ══════════════════════════════════════════════════════
     # 入场检查
@@ -683,9 +737,6 @@ def run():
             }
             entry_actions.append(pos)
 
-    # ── V5.17: equity 由 market_equity 统一计算（持仓按最新收盘价估值）──
-    state["equity"] = market_equity(state, data_cache)
-
     # ══════════════════════════════════════════════════════
     # 打印输出
     # ══════════════════════════════════════════════════════
@@ -708,15 +759,25 @@ def run():
                 showing_any = True
                 pnl_est = (exit_info["exit_price"] - exit_info["entry_price"]) * exit_info["shares"]
                 if exit_info["type"] == "half":
+                    # S48修复: 减半信号操作列显示"减半"而非"平仓"，
+                    # 避免用户误用 --settle 把半仓当全仓平掉
                     note = f"利润保护回撤2N PnL≈{pnl_est:+.0f}"
+                    print(line_fmt.format(sym, pos_str, "减半", "卖出",
+                           f"{exit_info['shares']}股",
+                           f"{exit_info['entry_price']:.3f}",
+                           f"{exit_info['exit_price']:.3f}",
+                           note))
+                    continue
                 else:
                     note = f"10日低点突破 PnL≈{pnl_est:+.0f}"
-                print(line_fmt.format(sym, pos_str, "平仓", "卖出",
-                       f"{exit_info['shares']}股",
-                       f"{exit_info['entry_price']:.3f}",
-                       f"{exit_info['exit_price']:.3f}",
-                       note))
-                continue
+                    if state.get("pending_half", {}).get(sym):
+                        note += " ⚠️先--settle-half再--settle"
+                    print(line_fmt.format(sym, pos_str, "平仓", "卖出",
+                           f"{exit_info['shares']}股",
+                           f"{exit_info['entry_price']:.3f}",
+                           f"{exit_info['exit_price']:.3f}",
+                           note))
+                    continue
 
             # 加仓了？
             add_info = next((a for a in add_actions if a["symbol"] == sym), None)
@@ -766,7 +827,7 @@ def run():
                             reason = f"ATR过滤(百分位{atr_pct:.2f}>{thr})"
                     sf = _get_sf(state, sym)
                     if sf.get("rejections", 0) > 0 and sf.get("last_was_win") is False:
-                        reason += f"  SignalFilter拒绝({sf[chr(39)]}rejections{chr(39)}]/3)"
+                        reason += f"  SignalFilter拒绝({sf['rejections']}/3)"
                 if not any(True for _ in state["positions"]) and not entry_actions:
                     showing_any = True
                     print(line_fmt.format(sym, "空仓", "—", "—", "—", "—", "—", reason))
@@ -831,6 +892,12 @@ def cmd_settle(state: dict, settle_str: str):
 
         pos = next((p for p in state["positions"] if p["code"] == sym), None)
         if pos:
+            # S48修复: 有未结算减半信号时拦截全平——此前按整仓平掉，
+            # 与回测（half 先执行、full 只平剩余半仓）账目分叉 2 倍股数。
+            if state.get("pending_half", {}).get(sym):
+                print(f"  [WARN] {sym} 有未结算减半信号，请先运行 "
+                      f"--settle-half {sym}=<减半成交价> 记账，再运行 --settle 平剩余仓位")
+                continue
             # 已有持仓 → 平仓
             exit_price = price
             pnl = (exit_price - pos["entry_price"]) * pos["shares"]
@@ -858,6 +925,11 @@ def cmd_settle(state: dict, settle_str: str):
             state["equity"] = market_equity(state)
             print(f"  [OK] {sym} 平仓: {pos['shares']}股 @ {exit_price:.3f} PnL={net_pnl:+,.0f}")
         else:
+            # S48修复: 暂停期内拒绝入场（对齐回测 _check_entry 的 pause 拦截，
+            # 此前暂停只挡 run() 预览，--settle 可绕过风控直接建仓）
+            if _is_symbol_paused(state, sym, date.today()):
+                print(f"  [WARN] {sym} 处于暂停期（至 {state['paused_until'][sym]}），无法入场")
+                continue
             df = get_data_for(sym)
             if df is None or len(df) < 100:
                 print(f"  [WARN] {sym} 无足够数据，无法入场")
@@ -947,6 +1019,13 @@ def cmd_settle_half(state: dict, settle_str: str):
         if pos.get("half_closed", False):
             print(f"  [WARN] {sym} 已减半过，不能再次减半")
             continue
+        # S48修复: 校验待执行减半信号账本——无 run() 输出的减半信号拒绝结算，
+        # 防止对未触发品种减半或同一信号重复记账。
+        pending = state.get("pending_half", {}).get(sym)
+        if pending is None:
+            print(f"  [WARN] {sym} 无待执行减半信号，拒绝结算"
+                  f"（请先运行 py scripts/daily_signal.py 查看当日信号）")
+            continue
 
         half_shares = pos["shares"] // 2
         if half_shares <= 0:
@@ -958,9 +1037,14 @@ def cmd_settle_half(state: dict, settle_str: str):
         fee = half_shares * exit_price * (COMMISSION * 2 + SLIPPAGE)
         net_pnl = pnl - fee
 
+        # S48修复: 对齐回测 reduce_shares（turtle_core.py:846-847）——
+        # shares_per_unit 按精确比例缩减（下限 1 股），不再 floor 到整手
+        # （此前 spu=300 时镜像缩到 100 而回测为 150，加仓量系统性偏小）。
+        ratio = 1 - half_shares / pos["shares"]
         state["cash"] += half_shares * exit_price * (1 - COMMISSION - SLIPPAGE)
         pos["shares"] -= half_shares
         pos["half_closed"] = True
+        pos["shares_per_unit"] = max(1, int(pos["shares_per_unit"] * ratio))
 
         state.setdefault("half_exit_events", []).append({
             "symbol": sym, "direction": "long",
@@ -972,6 +1056,8 @@ def cmd_settle_half(state: dict, settle_str: str):
         })
 
         state["equity"] = market_equity(state)
+        # S48修复: 消费减半信号账本（同一条命令重复提交时第二次会被校验拦截）
+        state["pending_half"].pop(sym, None)
         print(f"  [OK] {sym} 减半: {half_shares}股 @ {exit_price:.3f} PnL={net_pnl:+,.0f} 剩余{pos['shares']}股")
 
     save_state(state)
@@ -1003,18 +1089,34 @@ def cmd_settle_add(state: dict, settle_str: str):
         if pos["units"] >= MAX_UNITS:
             print(f"  [WARN] {sym} 已达最大单位数 {MAX_UNITS}，无法加仓")
             continue
+        # S48修复: 校验待执行加仓信号账本——无 run() 输出的加仓信号拒绝结算，
+        # 防止对未触发品种加仓 / 同一信号重复结算（回测受 T+1 buy_today 约束）。
+        pending = state.get("pending_add", {}).get(sym)
+        if pending is None:
+            print(f"  [WARN] {sym} 无待执行加仓信号，拒绝加仓"
+                  f"（请先运行 py scripts/daily_signal.py 查看当日信号）")
+            continue
 
-        add_shares = pos.get("shares_per_unit", pos["shares"])
+        # S48修复: min_unit 下限抬升，对齐回测 _check_pyramid 的 min_unit clamp
+        add_shares = max(MIN_UNIT, pos.get("shares_per_unit", pos["shares"]))
         if add_shares <= 0:
             print(f"  [WARN] {sym} 单位股数异常，无法加仓")
             continue
 
+        # B5修复: 现金不足整单拒绝（对齐回测 broker 行为），此前现金可为负
+        cost = add_shares * price
+        if state["cash"] < cost:
+            print(f"  [WARN] {sym} 现金不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，无法加仓")
+            continue
+
         pos["shares"] += add_shares
         pos["units"] += 1
-        state["cash"] -= add_shares * price
+        state["cash"] -= cost
         state["buy_today"][sym] = True
 
         state["equity"] = market_equity(state)
+        # S48修复: 消费加仓信号账本（同一条命令重复提交时第二次会被校验拦截）
+        state["pending_add"].pop(sym, None)
         print(f"  [OK] {sym} 加仓: +{add_shares}股 @ {price:.3f} (单位{pos['units']}/{MAX_UNITS})")
 
     save_state(state)

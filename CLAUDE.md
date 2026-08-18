@@ -8,9 +8,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **双策略体系**：
 - **海龟策略**（`strategies/turtle_trading.py`）：基于 Backtrader 的海龟交易法则，含仓位管理/加仓/移动止损/品种退化检测
-- **N字结构策略**（`strategies/n_structure.py`）：纯 pandas/numpy 实现的 N 字形态识别策略，独立资金池运行
 
-**当前绩效**：海龟 CAGR 17.23%, MDD 13.84%, 夏普 1.10 | N字结构 S42 OOS CAGR 6.1%, MDD 18.7%, 289 tests passed
+
+**当前绩效**：海龟 CAGR 17.63%, MDD 13.25%, 夏普 0.94
 
 ## 命令速查
 
@@ -20,25 +20,23 @@ py scripts/pull_data.py                    # 拉取数据（支持增量/全量/
 
 # 回测
 py scripts/run_backtest.py                 # 单次回测
-py scripts/run_n_structure.py              # N字结构回测（--portfolio 组合模式）
 py scripts/run_comparison.py --save        # 基准对比 B1-B4
 py scripts/run_stress_test.py              # 压力测试
 
 # 参数优化
 py scripts/run_grid_search.py --workers 4  # 网格搜索（7个核心参数）
-py scripts/scan_n_structure.py             # N字参数扫描（--robustness 稳健性）
+
 
 # 报告
 py scripts/gen_report.py                   # 综合报告
 
 # 日线信号
 py scripts/daily_signal.py                 # 海龟日线信号
-py scripts/daily_signal_n_structure.py     # N字结构日线信号
+
 
 # 测试
 py -m pytest tests/ -q                     # 快速测试
 py -m pytest tests/ -v --tb=short -x      # 全量测试（CI模式，含超时）
-py -m pytest tests/test_n_structure.py -v  # 单文件测试
 py -m pytest tests/ -q -k "test_name"     # 单测试用例
 py -m pytest tests/ --cov=src             # 覆盖率测试
 
@@ -64,10 +62,9 @@ py scripts/check_consistency.py            # 文档一致性校验
 │   └── benchmarks.py             #   基准策略 B1(买入持有)/B2(等权再平衡)/B3(ATR等风险)
 ├── strategies/                   # 策略层（Layer 3）
 │   ├── turtle_trading.py         #   Backtrader TurtleStrategy（入场/退出/加仓/品种退化/风控）
-│   └── n_structure.py            #   N字结构策略（纯pandas：形态识别/趋势出场/组合回测）
+│  
 ├── scripts/                      # 脚本层（Layer 4，从根目录调用）
 │   ├── run_backtest.py           #   核心回测引擎（可被其他脚本import复用）
-│   ├── run_n_structure.py        #   N字结构回测入口
 │   ├── run_grid_search.py        #   网格搜索（多进程/两阶段/权重搜索）
 │   ├── run_comparison.py         #   基准对比
 │   ├── gen_report.py             #   综合报告生成
@@ -75,7 +72,6 @@ py scripts/check_consistency.py            # 文档一致性校验
 ├── tests/                        #  pytest 测试（289 个函数）
 │   ├── test_turtle_core.py       #   海龟核心计算测试
 │   ├── test_turtle_strategy.py   #   TurtleStrategy 集成测试
-│   ├── test_n_structure.py       #   N字结构策略测试（44个）
 │   ├── test_risk_parity.py       #   风险平价测试
 │   ├── test_data_pipeline.py     #   数据管道测试
 │   └── ...
@@ -94,7 +90,7 @@ py scripts/check_consistency.py            # 文档一致性校验
 Layer 0: 外部库       pandas, numpy, backtrader, yaml, tushare
 Layer 1: 工具模块     config_loader, data_utils, data_pipeline
 Layer 2: 计算模块     turtle_core, risk_parity, market_regime, benchmarks
-Layer 3: 策略层       turtle_trading.py (TurtleStrategy) + n_structure.py (NStructureStrategy)
+Layer 3: 策略层       turtle_trading.py (TurtleStrategy)
 Layer 4: 脚本层       scripts/run_*.py
 Layer 5: 数据输出     results/ 下的报告与 CSV
 ```
@@ -113,12 +109,10 @@ Layer 5: 数据输出     results/ 下的报告与 CSV
 
 ### 双策略入场确认
 - 海龟策略支持 `breakout`（20日突破）和 `dual`（突破 + MA10金叉双模式）
-- N字结构通过 `entry_confirm_bars` 控制连续确认 K 线数防假突破
+
 
 ### 防止未来数据
 - 唐奇安通道采用 `shift(1)` 确保不含当日价格
-- N字结构用 `confirm_k` 延迟确认极值，`local_half_window ≤ confirm_k` 做运行时校验
-- N字结构信号在 bar i-1 判断，在 bar i 开盘价执行
 - 前复权方向公式：`adj[t] / adj[latest]`（非 `latest/adj[t]`）
 
 ### 数据管道要点
@@ -141,5 +135,4 @@ Layer 5: 数据输出     results/ 下的报告与 CSV
 - **ATR**：指数平滑，初始值=前 N 个 TR 的简单平均，后续 `EMA = (1-1/N) × prev + (1/N) × TR`
 - **Hurst指数**：重标极差法 (R/S)，H > 0.55 趋势持续，< 0.45 均值回归
 - **风险平价**：Spinu (2013) Newton-Raphson 迭代求解
-- **N字结构**：从右向左扫描 B→D→A 三级局部极值 + 确认延迟
 - **品种退化**：三规则自动检测（沉默型/拦截型/磨损型）

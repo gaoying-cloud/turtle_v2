@@ -230,8 +230,13 @@ def simulate_execution(state: dict, data_cache: dict,
             net_pnl = pnl - fee
 
             state["cash"] += half_shares * exec_price * (1 - COMMISSION - SLIPPAGE)
+            # S48修复: 同步 B6 —— 减半后 shares_per_unit 按精确比例缩减
+            # （对齐 daily_signal.cmd_settle_half 与回测 reduce_shares），
+            # 此前保持原值，dry-run 中后续加仓量是实盘/回测的 2 倍。
+            ratio = 1 - half_shares / pos["shares"]
             pos["shares"] -= half_shares
             pos["half_closed"] = True
+            pos["shares_per_unit"] = max(1, int(pos["shares_per_unit"] * ratio))
 
             state.setdefault("half_exit_events", []).append({
                 "symbol": sym, "direction": "long",

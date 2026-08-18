@@ -34,7 +34,7 @@ DATA_DIR = PROJECT_ROOT / "data" / "etf_daily"
 INDEX_DIR = PROJECT_ROOT / "data" / "index_daily"
 
 # ── 算法常量 ──
-SPLIT_DETECTION_THRESHOLD = 0.15  # 拆分/合并事件的价格偏离阈值
+SPLIT_DETECTION_THRESHOLD = 0.25  # 拆分/合并事件的价格偏离阈值（>创业板20%涨跌停，<真实拆分50%+跳空）
 MAX_DAILY_CHANGE = 0.50           # 前复权后单日涨跌幅上限，超过即判复权失败
 
 # Tushare 通用原始字段
@@ -200,8 +200,11 @@ def _adjust_forward(df: pd.DataFrame, code: str) -> pd.DataFrame:
     adj_df = _fetch_adj_factors(code)
     if not adj_df.empty:
         result = _apply_factor_adjustment(df, adj_df)
-        # fund_adj 后若仍有残留跳空，叠加价格检测补齐 fund_adj 漏记的事件
-        if not result.empty and _has_residual_cliff(result):
+        # fund_adj 后若仍有残留跳空，叠加价格检测补齐 fund_adj 漏记的事件。
+        # 但若 fund_adj 全为 1.0（官方确认无除权/拆分事件），跳过价格检测，
+        # 避免将创业板 20% 真实涨跌停误判为拆分（SPLIT_DETECTION_THRESHOLD 只防漏网，不伪造事件）。
+        has_real_adj = (adj_df["adj_factor"] != 1.0).any()
+        if has_real_adj and not result.empty and _has_residual_cliff(result):
             logger.warning("[%s] fund_adj 后仍检测到残留跳空，叠加价格检测补齐", code)
             result = _detect_and_adjust_splits(result)
     else:
