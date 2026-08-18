@@ -90,35 +90,35 @@ class TestShouldEnter:
     def test_reject_below_breakout(self, empty_state):
         """close 未突破 20 日高点 → 拒绝。"""
         signals = {"entry_high_20": 10.5}
-        assert ds.should_enter("510500.SH", 10.0, signals, empty_state, date(2024, 1, 1)) is False
+        assert ds.should_enter("510500.SH", 10.0, signals, empty_state) is False
 
     def test_accept_first_signal(self, empty_state):
         """首个信号无条件接受（last_was_win=None）。"""
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is True
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is True
 
     def test_reject_buy_today(self, empty_state):
         """T+1：当日已买入同品种 → 拒绝。"""
         empty_state["buy_today"]["510500.SH"] = True
         signals = {"entry_high_20": 10.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is False
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is False
 
     def test_reject_high_atr_pct(self, empty_state):
         """ATR 百分位 > 0.75 → 高波动过滤。"""
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.9}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is False
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is False
 
     def test_accept_after_win(self, empty_state):
         """上次盈利出场 → 接受下一次入场。"""
         ds.record_trade_result(empty_state, "510500.SH", was_win=True)
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is True
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is True
 
     def test_reject_after_loss(self, empty_state):
         """上次亏损出场 → 拒绝，且 rejections 递增。"""
         ds.record_trade_result(empty_state, "510500.SH", was_win=False)
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is False
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is False
         assert empty_state["signal_filter"]["510500.SH"]["rejections"] == 1
 
     def test_force_release_after_3_rejections(self, empty_state):
@@ -126,7 +126,7 @@ class TestShouldEnter:
         ds.record_trade_result(empty_state, "510500.SH", was_win=False)
         empty_state["signal_filter"]["510500.SH"]["rejections"] = 2
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state, date(2024, 1, 1)) is True
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is True
 
 
 # ════════════════════════════════════════════════════════════
@@ -191,16 +191,16 @@ class TestShouldAdd:
         """触发价 = entry + units × step × n_at_entry。"""
         pos = self._pos(units=1, entry=10.0, n_at_entry=0.5)
         # 10 + 1*2.0*0.5 = 11.0
-        assert ds.should_add("510500.SH", 11.0, 0.5, pos) is True
+        assert ds.should_add("510500.SH", 11.0, pos) is True
 
     def test_trigger_not_reached(self):
         pos = self._pos(units=1, entry=10.0, n_at_entry=0.5)
-        assert ds.should_add("510500.SH", 10.99, 0.5, pos) is False
+        assert ds.should_add("510500.SH", 10.99, pos) is False
 
     def test_max_units(self):
         """已达最大单位数 → 不加仓。"""
         pos = self._pos(units=ds.MAX_UNITS)
-        assert ds.should_add("510500.SH", 999.0, 0.5, pos) is False
+        assert ds.should_add("510500.SH", 999.0, pos) is False
 
 
 # ════════════════════════════════════════════════════════════
@@ -209,23 +209,19 @@ class TestShouldAdd:
 
 class TestCalcFade:
     @staticmethod
-    def _patch_load(monkeypatch, n_pos: int):
-        state = {"positions": [{"code": f"S{i}"} for i in range(n_pos)]}
-        monkeypatch.setattr(ds, "load_state", lambda: state)
+    def _state(n_pos: int) -> dict:
+        return {"positions": [{"code": f"S{i}"} for i in range(n_pos)]}
 
-    def test_zero_positions(self, monkeypatch):
-        self._patch_load(monkeypatch, 0)
-        assert ds.calc_fade() == 1.0
+    def test_zero_positions(self):
+        assert ds.calc_fade(self._state(0)) == 1.0
 
-    def test_three_positions(self, monkeypatch):
+    def test_three_positions(self):
         """6 品种表：3 持仓 → 0.85。"""
-        self._patch_load(monkeypatch, 3)
-        assert ds.calc_fade() == 0.85
+        assert ds.calc_fade(self._state(3)) == 0.85
 
-    def test_beyond_table(self, monkeypatch):
+    def test_beyond_table(self):
         """超过表范围 → 默认 0.5。"""
-        self._patch_load(monkeypatch, 7)
-        assert ds.calc_fade() == 0.5
+        assert ds.calc_fade(self._state(7)) == 0.5
 
 
 # ════════════════════════════════════════════════════════════

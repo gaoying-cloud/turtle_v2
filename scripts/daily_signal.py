@@ -213,7 +213,7 @@ def compute_signals(df: pd.DataFrame) -> dict:
 #  核心判断
 # ════════════════════════════════════════════════════════════
 
-def should_enter(symbol: str, close: float, signals: dict, state: dict, today: date) -> bool:
+def should_enter(symbol: str, close: float, signals: dict, state: dict) -> bool:
     """入场条件：close > 20日高点，且通过 SignalFilter（对齐 turtle_core.SignalFilter）。
 
     SignalFilter 规则：
@@ -301,7 +301,7 @@ def check_exit(symbol: str, low: float, close: float, signals: dict, state: dict
 
 
 
-def should_add(symbol: str, price: float, n: float, pos: dict) -> bool:
+def should_add(symbol: str, price: float, pos: dict) -> bool:
     """加仓条件：price >= entry_price + units * PYRAMID_STEP * n_at_entry（对齐策略核心）。
 
     使用当日最高价(high)判断加仓，与 Backtrader 回测对齐——盘中冲高触及加仓价即触发。
@@ -332,9 +332,9 @@ def market_equity(state: dict, data_cache: dict | None = None) -> float:
     return state["cash"] + pos_value
 
 
-def calc_fade() -> float:
+def calc_fade(state: dict) -> float:
     """集中度衰减系数，与 turtle_trading.py 的 fade_table 对齐。"""
-    n_pos = len([p for p in load_state().get("positions", [])])
+    n_pos = len([p for p in state.get("positions", [])])
     n_total = len(ETFS)
     if n_total >= 7:
         tbl = {0: 1.0, 1: 1.0, 2: 1.0, 3: 1.0, 4: 0.8, 5: 0.6, 6: 0.5}
@@ -604,7 +604,7 @@ def run():
             continue
         high = df["high"].iloc[-1]
         close = df["close"].iloc[-1]
-        if should_add(sym, high, n, pos):
+        if should_add(sym, high, pos):
             # V5.16: 加仓股数复用初始 shares_per_unit（对齐策略核心 pos.shares_per_unit）
             shares = pos.get("shares_per_unit", pos["shares"])
             if shares <= 0:
@@ -646,14 +646,14 @@ def run():
         df = data_cache[sym]
         sig = sig_cache[sym]
         close = df["close"].iloc[-1]
-        if should_enter(sym, close, sig, state, today):
+        if should_enter(sym, close, sig, state):
             n = sig.get("n")
             if n is None or n <= 0:
                 continue
             # V5.17: sizing 基于 equity（多笔入场共享同一基数），
             #        sim_cash 作为现金上限兜底（配置顺序先到先得）。
             # V6.2: 集中度衰减
-            _fade = calc_fade()
+            _fade = calc_fade(state)
             _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
             shares = calc_shares(sizing_equity, n, close, max_cash=sim_cash, fade=_fade, weight_mult=_weight_mult)
             if shares <= 0:
@@ -694,7 +694,12 @@ def run():
         sig = sig_cache.get(sym)
         pos = next((p for p in state["positions"] if p["code"] == sym), None)
         pos_str = f"{pos['shares']}股" if pos else "空仓"
-        holding_days = (today - datetime.strptime(pos["entry_date"], "%Y-%m-%d").date()).days if pos else 0
+        holding_days = 0
+        if pos:
+            try:
+                holding_days = (today - datetime.strptime(pos["entry_date"], "%Y-%m-%d").date()).days
+            except (ValueError, TypeError):
+                holding_days = 0
 
         if pos:
             # 检查是否触发了退出信号
@@ -754,15 +759,16 @@ def run():
                     if entry_high and close <= entry_high:
                         reason = f"未突破({close:.2f}<{entry_high:.2f})"
                     else:
-                        # 突破条件满足但被ATR百分位过滤
+                        # 突破已满足 → 检查 ATR 百分位过滤与 SignalFilter
                         atr_pct = sig.get("atr_pct_252")
                         thr = TURTLE.get("atr_pct_threshold", 0.75)
                         if TURTLE.get("atr_pct_filter", False) and atr_pct is not None and atr_pct > thr:
                             reason = f"ATR过滤(百分位{atr_pct:.2f}>{thr})"
-                    sf = _get_sf(state, sym)
-                    if sf.get("rejections", 0) > 0 and sf.get("last_was_win") is False:
-                        reason += f"  SignalFilter拒绝({sf['rejections']}/3)"
-                if not any(True for _ in state["positions"]) and not entry_actions:
+                        else:
+                            sf = _get_sf(state, sym)
+                            if sf.get("rejections", 0) > 0 and sf.get("last_was_win") is False:
+                                reason = f"SignalFilter拒绝({sf['rejections']}/3)"
+                if not state["positions"] and not entry_actions:
                     showing_any = True
                     print(line_fmt.format(sym, "空仓", "—", "—", "—", "—", "—", reason))
 
@@ -828,9 +834,10 @@ def cmd_settle(state: dict, settle_str: str):
         if pos:
             # 已有持仓 → 平仓
             exit_price = price
-            pnl = (exit_price - pos["entry_price"]) * pos["shares"]
-            fee = pos["shares"] * exit_price * (COMMISSION * 2 + SLIPPAGE)
-            net_pnl = pnl - fee
+            gross_pnl = (exit_price - pos["entry_price"]) * pos["shares"]
+            fee = pos["shares"] * pos["entry_price"] * (COMMISSION + SLIPPAGE) \
+                + pos["shares"] * exit_price * (COMMISSION + SLIPPAGE)
+            net_pnl = gross_pnl - fee
             was_win = net_pnl > 0
             record_trade_result(state, sym, was_win)
             cl = state["consecutive_losses"].get(sym, 0)
@@ -867,7 +874,7 @@ def cmd_settle(state: dict, settle_str: str):
                 print(f"  [WARN] {sym} ATR 计算异常，无法入场")
                 continue
             _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
-            shares = calc_shares(sizing_equity, n, price, max_cash=state["cash"], fade=calc_fade(), weight_mult=_weight_mult)
+            shares = calc_shares(sizing_equity, n, price, max_cash=state["cash"], fade=calc_fade(state), weight_mult=_weight_mult)
             if shares <= 0:
                 print(f"  [WARN] {sym} 可买股数为 0，无法入场")
                 continue
@@ -891,7 +898,7 @@ def cmd_settle(state: dict, settle_str: str):
                 "protection_activated": False,       # ★ 新增初始化
             }
             state["positions"].append(pos)
-            state["cash"] -= shares * price
+            state["cash"] -= shares * price * (1 + COMMISSION + SLIPPAGE)
             # V5.17: equity 统一由 market_equity 计算（刚入场按 entry_price 估值）
             state["equity"] = market_equity(state)
             state["buy_today"][sym] = True
@@ -949,9 +956,10 @@ def cmd_settle_half(state: dict, settle_str: str):
             continue
 
         exit_price = price
-        pnl = (exit_price - pos["entry_price"]) * half_shares
-        fee = half_shares * exit_price * (COMMISSION * 2 + SLIPPAGE)
-        net_pnl = pnl - fee
+        gross_pnl = (exit_price - pos["entry_price"]) * half_shares
+        fee = half_shares * pos["entry_price"] * (COMMISSION + SLIPPAGE) \
+            + half_shares * exit_price * (COMMISSION + SLIPPAGE)
+        net_pnl = gross_pnl - fee
 
         state["cash"] += half_shares * exit_price * (1 - COMMISSION - SLIPPAGE)
         pos["shares"] -= half_shares
@@ -1015,7 +1023,7 @@ def cmd_settle_add(state: dict, settle_str: str):
 
         pos["shares"] += add_shares
         pos["units"] += 1
-        state["cash"] -= cost
+        state["cash"] -= cost * (1 + COMMISSION + SLIPPAGE)
         state["buy_today"][sym] = True
 
         state["equity"] = market_equity(state)

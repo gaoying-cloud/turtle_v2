@@ -678,7 +678,7 @@ def run_walkforward(start_date: Optional[str] = None,
                 continue
             high = ohlc[1]
 
-            if should_add(sym, high, n, pos):
+            if should_add(sym, high, pos):
                 shares = pos.get("shares_per_unit", pos["shares"])
                 if shares > 0:
                     add_actions.append({
@@ -713,7 +713,7 @@ def run_walkforward(start_date: Optional[str] = None,
                 continue
             close = ohlc[3]
 
-            if should_enter(sym, close, sig, state, trading_date.date()):
+            if should_enter(sym, close, sig, state):
                 n = sig.get("n")
                 if n is None or n <= 0:
                     continue
