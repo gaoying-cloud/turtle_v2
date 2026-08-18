@@ -603,6 +603,7 @@ def run():
         if n is None or n <= 0:
             continue
         high = df["high"].iloc[-1]
+        close = df["close"].iloc[-1]
         if should_add(sym, high, n, pos):
             # V5.16: 加仓股数复用初始 shares_per_unit（对齐策略核心 pos.shares_per_unit）
             shares = pos.get("shares_per_unit", pos["shares"])
@@ -760,7 +761,7 @@ def run():
                             reason = f"ATR过滤(百分位{atr_pct:.2f}>{thr})"
                     sf = _get_sf(state, sym)
                     if sf.get("rejections", 0) > 0 and sf.get("last_was_win") is False:
-                        reason += f"  SignalFilter拒绝({sf[chr(39)]}rejections{chr(39)}]/3)"
+                        reason += f"  SignalFilter拒绝({sf['rejections']}/3)"
                 if not any(True for _ in state["positions"]) and not entry_actions:
                     showing_any = True
                     print(line_fmt.format(sym, "空仓", "—", "—", "—", "—", "—", reason))
