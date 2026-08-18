@@ -10,7 +10,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **海龟策略**（`strategies/turtle_trading.py`）：基于 Backtrader 的海龟交易法则，含仓位管理/加仓/移动止损/品种退化检测
 
 
-**当前绩效**：海龟 CAGR 17.63%, MDD 13.25%, 夏普 0.94
+**当前绩效**：海龟 CAGR 17.68%, MDD 13.25%, 夏普 0.94
 
 ## 命令速查
 
