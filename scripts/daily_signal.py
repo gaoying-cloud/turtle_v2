@@ -575,6 +575,8 @@ def run():
                 "exit_price": float(close),
             })
         elif exit_type == "half":
+            # B10修复: 减半同样仅提示，结算统一走 --settle-half。
+            # 此前 run() 直接减仓+记账，与 full 仅提示不对称，且与 --settle-half 双重记账。
             half_shares = pos["shares"] // 2
             exit_signals.append({
                 "code": sym, "type": "half",
@@ -582,22 +584,13 @@ def run():
                 "entry_price": pos["entry_price"],
                 "exit_price": float(close),
             })
-            # ★★★ 减半闭环：更新持仓状态，标记 half_closed，记录事件 ★★★
-            pos["half_closed"] = True
-            pos["shares"] -= half_shares
-            pnl_half = (float(close) - pos["entry_price"]) * half_shares
-            state.setdefault("half_exit_events", []).append({
-                "symbol": sym, "direction": "long",
-                "entry_date": pos["entry_date"], "exit_date": today_str,
-                "entry_price": pos["entry_price"], "exit_price": float(close),
-                "shares_exited": half_shares, "shares_remaining": pos["shares"],
-                "pnl": round(pnl_half, 2), "was_win": pnl_half > 0,
-                "holding_days": (today - datetime.strptime(pos["entry_date"], "%Y-%m-%d").date()).days,
-            })
 
     # ══════════════════════════════════════════════════════
-    # 加仓检查（仅对剩余持仓，跳过已触发退出信号的）
+    # 加仓检查（仅记录信号，不修改持仓；结算统一走 --settle-add）
     # ══════════════════════════════════════════════════════
+    # B2/B3/B4修复: 此前加仓信号直接写入 state 且不扣现金，导致 run() 之后
+    # 账目失真、仓位可突破本金。现与回测 broker 对齐——现金不足整单跳过，
+    # 通过的成本占用计入 sim_cash，供后续入场检查先到先得。
     add_actions = []
     exiting_symbols = {e["code"] for e in exit_signals}
     for pos in state["positions"]:
@@ -615,16 +608,20 @@ def run():
             shares = pos.get("shares_per_unit", pos["shares"])
             if shares <= 0:
                 continue
-            # 更新持仓（n_at_entry 保持不变，对齐策略核心）
-            pos["shares"] += shares
-            pos["units"] += 1
-            # T+1 标记
-            state["buy_today"][sym] = True
-            add_actions.append({"symbol": sym, "shares": shares, "units": pos["units"], "price": close})
+            cost = shares * close
+            if sim_cash < cost:
+                print(f"  [风控] {sym} 加仓信号现金不足 (需 {cost:,.0f}，可用 {sim_cash:,.0f})，跳过")
+                continue
+            sim_cash -= cost
+            add_actions.append({"symbol": sym, "shares": shares,
+                                "units": pos["units"] + 1, "price": close})
 
     # ══════════════════════════════════════════════════════
     # S45: 5日回撤全局暂停检查（对齐 turtle_trading._check_5day_drawdown）
     # ══════════════════════════════════════════════════════
+    # B7修复: 快照必须用当日权益（最新收盘价估值），此前用 state 中
+    # 昨天保存的 equity，回撤监控整体错位一天。
+    state["equity"] = market_equity(state, data_cache)
     _update_equity_snapshot(state, today_str, state["equity"])
     global_paused = _check_5day_drawdown_pause(state, state["equity"])
     if global_paused:
@@ -682,9 +679,6 @@ def run():
                 "protection_activated": False,      # ★ 新增初始化
             }
             entry_actions.append(pos)
-
-    # ── V5.17: equity 由 market_equity 统一计算（持仓按最新收盘价估值）──
-    state["equity"] = market_equity(state, data_cache)
 
     # ══════════════════════════════════════════════════════
     # 打印输出
@@ -961,6 +955,9 @@ def cmd_settle_half(state: dict, settle_str: str):
         state["cash"] += half_shares * exit_price * (1 - COMMISSION - SLIPPAGE)
         pos["shares"] -= half_shares
         pos["half_closed"] = True
+        # B6修复: 缩减单位股数，对齐回测 reduce_shares（减半后后续加仓量同步减半，
+        # 取整到整手；此前减半后 shares_per_unit 不变，加仓量是回测的 2 倍）
+        pos["shares_per_unit"] = max(MIN_UNIT, (pos["shares_per_unit"] // 2) // MIN_UNIT * MIN_UNIT)
 
         state.setdefault("half_exit_events", []).append({
             "symbol": sym, "direction": "long",
@@ -1009,9 +1006,15 @@ def cmd_settle_add(state: dict, settle_str: str):
             print(f"  [WARN] {sym} 单位股数异常，无法加仓")
             continue
 
+        # B5修复: 现金不足整单拒绝（对齐回测 broker 行为），此前现金可为负
+        cost = add_shares * price
+        if state["cash"] < cost:
+            print(f"  [WARN] {sym} 现金不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，无法加仓")
+            continue
+
         pos["shares"] += add_shares
         pos["units"] += 1
-        state["cash"] -= add_shares * price
+        state["cash"] -= cost
         state["buy_today"][sym] = True
 
         state["equity"] = market_equity(state)

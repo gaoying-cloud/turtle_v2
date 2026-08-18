@@ -729,11 +729,14 @@ class TurtleStrategy(bt.Strategy):
             risk = self.params.risk_per_unit
         mu = self.params.min_unit if hasattr(self.params, 'min_unit') else 100
         ml = self.params.multipliers.get(code, 1)
-        shares = calc_position_size(equity, n, price, risk, min_unit=mu, multiplier=ml)
+        # B1修复: sizing 分母必须用配置的止损倍数（1.5N），此前漏传导致
+        # 回测每单位真实风险仅 0.75%，与 daily_signal.py 的 1% 口径差 33%。
+        stop_mult = float(self.params.turtle_params.get("stop_atr_multiple", 2.0))
+        shares = calc_position_size(equity, n, price, risk, stop_mult=stop_mult,
+                                    min_unit=mu, multiplier=ml)
         if shares == 0:
             return
         # P0: 校验单品种风险敞口 ≤ single_max_risk
-        stop_mult = float(self.params.turtle_params.get("stop_atr_multiple", 2.0))
         per_share_risk = stop_mult * n
         requested_risk = shares * per_share_risk
         # 已有该品种的敞口
