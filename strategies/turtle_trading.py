@@ -124,6 +124,7 @@ class TurtleStrategy(bt.Strategy):
 		        ("use_adaptive_exit", False),       # 未启用（S13实验已归档）
 		        ("use_atr_pct_filter", True),       # [S17] 开启 ATR 百分位入口过滤（默认启用）
 	        ("atr_pct_threshold", 0.75),        # [S17] ATR 百分位 > 此值不入场
+	        ("golden_output", None),            # [Phase0] 黄金参照导出路径(CSV)；None=不导出
 	    )
 
     def __init__(self):
@@ -171,6 +172,10 @@ class TurtleStrategy(bt.Strategy):
         self._trade_count: int = 0
         self._my_trades: List[dict] = []
         self._half_exit_events: List[dict] = []  # 利润保护减半事件（与完整交易分离）
+
+        # ── Phase 0: 黄金参照导出（notify_order 匹配信号意图 → 成交价/成交日/状态）──
+        self._fill_log: List[dict] = []
+        self._order_intents: Dict[int, dict] = {}   # order.ref → 信号意图元数据
 
         # ── 调试计数器（排查信号不足用） ──
         self._signal_count: Dict[str, int] = {}          # 突破信号次数
@@ -774,20 +779,19 @@ class TurtleStrategy(bt.Strategy):
         # ── 执行入场（多头或空头） ──
         dt = data.datetime.date(0)
         direction = "long" if is_long else "short"
+        # _checksubmit=False：跳过提交时的跨订单伪现金检查（该检查会把同 bar
+        # 先前订单扣负的 cash 连坐到后续卖单），开盘按真实现金逐单独立执行
         if is_long:
-            self.buy(data=data, size=shares)
+            order = self.buy(data=data, size=shares, _checksubmit=False)
             action = "买入"
         else:
-            self.sell(data=data, size=shares)
+            order = self.sell(data=data, size=shares, _checksubmit=False)
             action = "卖出"
-
-        self._positions.open(
-            code,
+        # 记账不再内联：持仓在 notify_order 收到 Completed 后由 _apply_fill 创建
+        # （修复幽灵持仓 bug：被 broker 拒单的订单不再产生持仓）
+        self._record_order_intent(
+            order, code, "entry", direction, dt, price, shares,
             system="filtered" if self.params.use_55_filter else "primary",
-            direction=direction,
-            entry_date=dt,
-            entry_price=price,
-            shares=shares,
             n_at_entry=n,
             stop_loss=calc_fixed_stop(price, n, 2.0, direction) if direction == "short" else 0.0,
             entry_mode=entry_source or "breakout",
@@ -795,7 +799,6 @@ class TurtleStrategy(bt.Strategy):
         if code in self.params.t_plus_one_symbols:
             self._buy_today[code] = True
 
-        self._enter_count[code] = self._enter_count.get(code, 0) + 1
         logger.info("[入场] %s → %s %d 股 @ %.4f (N=%.4f %s)",
                     code, action, shares, price, n, direction)
 
@@ -879,88 +882,34 @@ class TurtleStrategy(bt.Strategy):
     # ════════════════════════════════════════════════════════
 
     def _execute_exit(self, code: str, data: bt.feeds.PandasData, pos: Position):
-        """执行平仓。"""
+        """执行平仓：只下单 + 记录意图；记账（关仓/SignalFilter/连亏/交易记录）
+        在 notify_order 收到 Completed 后由 _apply_fill 执行（修复幽灵持仓 bug）。"""
         dt = data.datetime.date(0)
         price = data.close[0]
-        if pos.direction == "short":
-            pnl = (pos.entry_price - price) * pos.total_shares
-        else:
-            pnl = (price - pos.entry_price) * pos.total_shares
-        was_win = pnl > 0
 
-        self.close(data=data)
-        self._positions.close(code)
-
-        # 更新过滤器
-        self._filter.record_result(code, was_win)
-
-        # 更新风控状态（按品种）
-        self._trade_count += 1
-        cl = self._consecutive_losses.get(code, 0)
-        if not was_win:
-            cl += 1
-            self._consecutive_losses[code] = cl
-            # 连续亏损暂停（仅该品种）
-            if cl >= self.params.max_consecutive_losses:
-                self._enter_pause(code, f"{code} 连续亏损 {cl} 次")
-        else:
-            self._consecutive_losses[code] = 0
-
-        # 记录交易
-        self._my_trades.append({
-            "symbol": code,
-            "direction": pos.direction,
-            "entry_date": pos.entry_date.isoformat() if pos.entry_date else "",
-            "exit_date": dt.isoformat(),
-            "entry_price": pos.entry_price,
-            "exit_price": price,
-            "units": pos.units,
-            "shares": pos.total_shares,
-            "pnl": round(pnl, 2),
-            "was_win": was_win,
-            "holding_days": pos.holding_days,
-            "account_cash": round(self.broker.getcash(), 2),
-        })
-
-        logger.info("[退出] %s → 卖出 %d 股 @ %.4f PnL=%.2f %s",
-                    code, pos.total_shares, price, pnl,
-                    "盈利" if was_win else "亏损")
+        order = self.close(data=data, _checksubmit=False)
+        # close() 在 broker 无持仓(如入场被拒)时返回 None，跳过成交记录
+        if order is not None:
+            self._record_order_intent(order, code, "exit", pos.direction, dt, price, pos.total_shares)
 
     # ════════════════════════════════════════════════════════
     #  退出（半仓 — 利润保护）
     # ════════════════════════════════════════════════════════
 
     def _execute_half_exit(self, code: str, data: bt.feeds.PandasData, pos: Position):
-        """利润保护：平掉一半仓位，锁定半数利润（不关闭持仓）。"""
+        """利润保护：平掉一半仓位，锁定半数利润（不关闭持仓）。
+        只下单 + 记录意图；减半记账与事件在 notify_order 收到 Completed 后由 _apply_fill 执行。"""
         half_shares = pos.total_shares // 2
         if half_shares <= 0:
             return
 
         dt = data.datetime.date(0)
         price = data.close[0]
-        self.sell(data=data, size=half_shares)
-        self._positions.reduce_shares(code, half_shares)
+        order = self.sell(data=data, size=half_shares, _checksubmit=False)
+        self._record_order_intent(order, code, "half_exit", pos.direction, dt, price, half_shares)
 
-        pnl = (price - pos.entry_price) * half_shares
-        logger.info("[利润保护] %s → 减半 %d 股 @ %.4f PnL=%.2f",
-                    code, half_shares, price, pnl)
-
-        # 记录半仓事件（不更新 SignalFilter，不算完整交易）
-        self._half_exit_events.append({
-            "symbol": code,
-            "direction": pos.direction,
-            "entry_date": pos.entry_date.isoformat() if pos.entry_date else "",
-            "exit_date": dt.isoformat(),
-            "exit_type": "half_profit_protection",
-            "entry_price": pos.entry_price,
-            "exit_price": price,
-            "shares_exited": half_shares,
-            "shares_remaining": pos.total_shares,
-            "pnl": round(pnl, 2),
-            "was_win": pnl > 0,
-            "holding_days": pos.holding_days,
-            "account_cash": round(self.broker.getcash(), 2),
-        })
+        logger.info("[利润保护] %s → 减半 %d 股 @ %.4f",
+                    code, half_shares, price)
 
     # ════════════════════════════════════════════════════════
     #  加仓
@@ -1007,13 +956,14 @@ class TurtleStrategy(bt.Strategy):
         if shares < self.params.min_unit:
             shares = self.params.min_unit
         if pos.direction == "short":
-            self.sell(data=data, size=shares)
+            order = self.sell(data=data, size=shares, _checksubmit=False)
         else:
-            self.buy(data=data, size=shares)
+            order = self.buy(data=data, size=shares, _checksubmit=False)
+        self._record_order_intent(order, code, "add", pos.direction,
+                                  data.datetime.date(0), data.close[0], shares)
 
-        # 加仓后止损线不变（退出由10日高低点决定）
-        self._positions.add_unit(code, pos.stop_loss)
-
+        # 加仓记账不在内联执行：units 在 notify_order 收到 Completed 后由 _apply_fill 更新
+        # （修复幽灵持仓 bug：被 Margin 拒单的加仓不再膨胀 total_shares）
         direction_label = "做空加仓" if pos.direction == "short" else "加仓"
         logger.info("[%s] %s → +%d 股 @ %.4f now %d units SL=%.4f",
                     direction_label, code, shares, trigger, pos.units + 1, pos.stop_loss)
@@ -1050,6 +1000,205 @@ class TurtleStrategy(bt.Strategy):
         self._consecutive_losses[code] = 0
         logger.debug("[风控] %s 暂停交易 %d 天（至 %s）: %s",
                        code, pause_days, self._paused_until[code], reason)
+
+    # ════════════════════════════════════════════════════════
+    #  Phase 0: 黄金参照导出（notify_order）
+    # ════════════════════════════════════════════════════════
+
+    def _record_order_intent(self, order, code: str, action: str, direction: str,
+                             signal_date, signal_close: float, requested_shares: int,
+                             *, system=None, n_at_entry=None, stop_loss=None,
+                             entry_mode=None):
+        """记录订单的信号意图，供 notify_order 匹配成交价/成交日/状态。
+
+        action ∈ {"entry", "exit", "add", "half_exit"}；
+        signal_close = 信号日(bar T) close，即决策锚。
+        entry 专属字段（system/n_at_entry/stop_loss/entry_mode）供 _apply_fill
+        在成交确认时回填 _positions.open——决策锚信息 broker 成交事件里拿不到。
+        """
+        if order is None:
+            return
+        # 用 __dict__ 直接访问，兼容测试中 __new__ 绕过 __init__ 的场景
+        intents = self.__dict__.get("_order_intents")
+        if intents is None:
+            intents = {}
+            self.__dict__["_order_intents"] = intents
+        intents[order.ref] = {
+            "symbol": code,
+            "action": action,
+            "direction": direction,
+            "signal_date": signal_date,        # date 对象（bar T）
+            "signal_close": signal_close,       # 决策锚（bar T close）
+            "requested_shares": requested_shares,
+            "system": system,
+            "n_at_entry": n_at_entry,
+            "stop_loss": stop_loss,
+            "entry_mode": entry_mode,
+        }
+
+    def notify_order(self, order):
+        """Phase 0: 记录每笔订单的成交价/成交日/状态，导出 golden 参照。
+
+        关键口径（坑1）：回测无价格层滑点（未 set_slippage），order.executed.price
+        = T+1 open 裸成交价；commission+slippage 作为现金层百分比(0.00115)单独扣。
+        """
+        if order.status in [order.Submitted, order.Accepted]:
+            return
+        intent = self.__dict__.get("_order_intents", {}).get(order.ref)
+        if intent is None:
+            return
+        exec_data = order.executed
+        exec_dt = ""
+        if exec_data.dt:
+            dt_val = exec_data.dt
+            exec_dt = (bt.num2date(dt_val).date().isoformat()
+                       if isinstance(dt_val, float)
+                       else dt_val.date().isoformat())
+        exec_price = float(exec_data.price) if exec_data.price else None
+        exec_size = int(exec_data.size) if exec_data.size else 0
+        fill_log = self.__dict__.get("_fill_log")
+        if fill_log is None:
+            fill_log = []
+            self.__dict__["_fill_log"] = fill_log
+        fill_log.append({
+            "symbol": intent["symbol"],
+            "action": intent["action"],
+            "direction": intent["direction"],
+            "signal_date": intent["signal_date"].isoformat(),
+            "fill_date": exec_dt,
+            "signal_close": round(float(intent["signal_close"]), 4),
+            "fill_price": round(exec_price, 4) if exec_price is not None else None,
+            "shares_requested": int(intent["requested_shares"]),
+            "shares_executed": exec_size,
+            "order_status": order.getstatusname(),
+        })
+
+        # ── 修复幽灵持仓：仅在 broker 确认成交(Completed)后记账 ──
+        # Margin/Rejected/Canceled 不产生持仓（此前 next() 内联记账导致虚增）
+        if order.status == order.Completed:
+            if exec_price is None:
+                exec_price = intent["signal_close"]  # 防御（Completed 订单不应发生）
+            self._apply_fill(intent, exec_price, exec_size)
+
+    def _apply_fill(self, intent: dict, exec_price: float, exec_size: int):
+        """broker 确认成交后按意图记账（决策链与持仓的唯一更新入口）。
+
+        价格双轨（execution_semantics.md §3）：entry_price/exit_price 一律用决策锚
+        （intent["signal_close"]，信号日 T close）；exec_price 仅用于 high_since_entry
+        种子，绝不进入 PnL/决策计算。was_win = 锚-锚 gross > 0（C1 规范）。
+        """
+        code = intent["symbol"]
+        action = intent["action"]
+        shares = abs(exec_size)                 # 卖出单 exec size 为负
+        if shares <= 0:
+            return
+
+        if action == "entry":
+            if self._positions.has_position(code):
+                logger.warning("[记账] %s 已有持仓，忽略重复 entry 成交", code)
+                return
+            pos = self._positions.open(
+                code,
+                system=intent.get("system") or "primary",
+                direction=intent["direction"],
+                entry_date=intent["signal_date"],   # 决策锚日（bar T）
+                entry_price=intent["signal_close"], # 决策锚价（bar T close），非成交价
+                shares=shares,                      # 真实成交股数
+                n_at_entry=intent.get("n_at_entry") or 0.0,
+                stop_loss=intent.get("stop_loss") or 0.0,
+                entry_mode=intent.get("entry_mode") or "breakout",
+            )
+            # 未决项#3 对齐 daily：种子 = max(锚, 成交价)；fill 日 next() 的
+            # high_since_entry 更新会再取 max 当日 high → 两侧一致
+            pos.high_since_entry = max(intent["signal_close"], exec_price)
+            self._enter_count[code] = self._enter_count.get(code, 0) + 1
+
+        elif action == "add":
+            pos = self._positions.get(code)
+            if pos is None:
+                logger.warning("[记账] %s 无持仓，忽略 add 成交", code)
+                return
+            # 加仓后止损线不变（退出由10日高低点决定）
+            self._positions.add_unit(code, pos.stop_loss)
+
+        elif action == "exit":
+            pos = self._positions.get(code)
+            if pos is None:
+                logger.warning("[记账] %s 无持仓，忽略 exit 成交", code)
+                return
+            exit_anchor = intent["signal_close"]
+            if pos.direction == "short":
+                pnl = (pos.entry_price - exit_anchor) * pos.total_shares
+            else:
+                pnl = (exit_anchor - pos.entry_price) * pos.total_shares
+            was_win = pnl > 0
+            self._positions.close(code)
+
+            # 更新过滤器
+            self._filter.record_result(code, was_win)
+
+            # 更新风控状态（按品种）
+            self._trade_count += 1
+            cl = self._consecutive_losses.get(code, 0)
+            if not was_win:
+                cl += 1
+                self._consecutive_losses[code] = cl
+                # 连续亏损暂停（仅该品种）
+                if cl >= self.params.max_consecutive_losses:
+                    self._enter_pause(code, f"{code} 连续亏损 {cl} 次")
+            else:
+                self._consecutive_losses[code] = 0
+
+            # 记录交易
+            self._my_trades.append({
+                "symbol": code,
+                "direction": pos.direction,
+                "entry_date": pos.entry_date.isoformat() if pos.entry_date else "",
+                "exit_date": intent["signal_date"].isoformat(),
+                "entry_price": pos.entry_price,
+                "exit_price": exit_anchor,
+                "units": pos.units,
+                "shares": pos.total_shares,
+                "pnl": round(pnl, 2),
+                "was_win": was_win,
+                "holding_days": pos.holding_days,
+                "account_cash": round(self.broker.getcash(), 2),
+            })
+            logger.info("[退出] %s → 卖出 %d 股 @ %.4f PnL=%.2f %s",
+                        code, pos.total_shares, exit_anchor, pnl,
+                        "盈利" if was_win else "亏损")
+
+        elif action == "half_exit":
+            pos = self._positions.get(code)
+            if pos is None:
+                logger.warning("[记账] %s 无持仓，忽略 half_exit 成交", code)
+                return
+            exit_anchor = intent["signal_close"]
+            pnl = (exit_anchor - pos.entry_price) * shares   # 仅多头触发
+            self._positions.reduce_shares(code, shares)
+
+            # 记录半仓事件（不更新 SignalFilter，不算完整交易）
+            half_exit_events = self.__dict__.get("_half_exit_events")
+            if half_exit_events is None:
+                half_exit_events = []
+                self.__dict__["_half_exit_events"] = half_exit_events
+            half_exit_events.append({
+                "symbol": code,
+                "direction": pos.direction,
+                "entry_date": pos.entry_date.isoformat() if pos.entry_date else "",
+                "exit_date": intent["signal_date"].isoformat(),
+                "exit_type": "half_profit_protection",
+                "entry_price": pos.entry_price,
+                "exit_price": exit_anchor,
+                "shares_exited": shares,
+                "shares_remaining": pos.total_shares,   # reduce_shares 之后读
+                "pnl": round(pnl, 2),
+                "was_win": pnl > 0,
+                "holding_days": pos.holding_days,
+                "account_cash": round(self.broker.getcash(), 2),
+            })
+            logger.info("[利润保护] %s → 减半 %d 股 @ %.4f PnL=%.2f",
+                        code, shares, exit_anchor, pnl)
 
     # ════════════════════════════════════════════════════════
     #  stop() — 回测结束输出
@@ -1136,6 +1285,15 @@ class TurtleStrategy(bt.Strategy):
                     "合计", sig_t, fil_t, pau_t, loc_t, ent_t)
         logger.info("=" * 50)
 
+        # ── Phase 0: 导出黄金参照（notify_order 成交事件，按成交日排序） ──
+        if self.params.golden_output and self._fill_log:
+            out_path = Path(self.params.golden_output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            df_fill = pd.DataFrame(self._fill_log).sort_values(
+                ["fill_date", "symbol", "action"], kind="stable")
+            df_fill.to_csv(out_path, index=False)
+            logger.info("[Golden] 导出 %d 条成交事件 → %s", len(df_fill), out_path)
+
         # 存入实例属性供外部分析器获取
         self._trade_summary = {
             "total_trades": total_trades,
@@ -1146,4 +1304,5 @@ class TurtleStrategy(bt.Strategy):
             "final_value": self._equity(),
             "trades": pd.DataFrame(self._my_trades) if self._my_trades else pd.DataFrame(),
             "half_exits": self._half_exit_events,
+            "fills": self._fill_log,   # Phase 0: 成交事件
         }

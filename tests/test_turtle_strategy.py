@@ -177,13 +177,54 @@ def sig(high, low, close, n=0.5):
     }
 
 
+def settle(strat, code, action, exec_price, exec_size):
+    """取该 (symbol, action) 的最新订单意图，模拟 broker 成交（调用 _apply_fill）。
+
+    修复幽灵持仓后，记账只在 notify_order 收到 Completed 时发生；单测里
+    用本辅助直接触发成交确认，验证 _positions/_my_trades 的落地状态。
+    """
+    intents = [i for i in strat._order_intents.values()
+               if i["symbol"] == code and i["action"] == action]
+    assert intents, f"无 {code} {action} 意图"
+    intent = intents[-1]
+    strat._apply_fill(intent, exec_price, exec_size)
+    return intent
+
+
+class FakeOrder:
+    """模拟 backtrader Order（notify_order 的输入）。状态常量对齐 bt.Order。"""
+
+    Created = 0
+    Submitted = 1
+    Accepted = 2
+    Partial = 3
+    Completed = 4
+    Canceled = 5
+    Expired = 6
+    Margin = 7
+    Rejected = 8
+
+    def __init__(self, ref, status, exec_size=0, exec_price=0.0, dt=None):
+        self.ref = ref
+        self.status = status
+        self.executed = type("E", (), {"dt": dt, "price": exec_price, "size": exec_size})()
+        self._status_names = {
+            self.Submitted: "Submitted", self.Accepted: "Accepted",
+            self.Completed: "Completed", self.Margin: "Margin",
+            self.Rejected: "Rejected", self.Canceled: "Canceled",
+        }
+
+    def getstatusname(self):
+        return self._status_names.get(self.status, "?")
+
+
 # ════════════════════════════════════════════════════════════
 #  入场
 # ════════════════════════════════════════════════════════════
 
 class TestEntry:
     def test_breakout_enters(self, strat):
-        """突破20日高点 → 入场。"""
+        """突破20日高点 → 入场（记账在成交确认后）。"""
         strat._signals["510500.SH"] = sig(high=10.5, low=10.0, close=10.5)
         d = strat.datas[0]
         d.high[0] = 10.6          # > entry_high_20 = 10.4
@@ -191,7 +232,13 @@ class TestEntry:
 
         with patch.object(strat, "_next_idx", return_value=2):
             strat._check_entry("510500.SH", d)
+            # 已下单未成交：不记账
+            assert not strat._positions.has_position("510500.SH")
+            intent = settle(strat, "510500.SH", "entry", exec_price=10.6, exec_size=800)
             assert strat._positions.has_position("510500.SH")
+            pos = strat._positions.get("510500.SH")
+            assert pos.total_shares == 800
+            assert pos.entry_price == intent["signal_close"]  # 决策锚 = 信号日 close
 
     def test_no_breakout_skips(self, strat):
         """未突破 → 不入场（入场逻辑改为 close > entry_high）。"""
@@ -325,7 +372,7 @@ class TestTPlusOne:
 
 class TestPyramid:
     def test_triggers(self, strat):
-        """达触发价 → 加仓。"""
+        """达触发价 → 加仓（units 在成交确认后更新）。"""
         strat.params.pyramid_step = 0.5  # 测试使用0.5N间距
         strat._signals["510500.SH"] = sig(high=11, low=10, close=10.8, n=0.5)
         pos = strat._positions.open("510500.SH", entry_price=10.0, shares=800,
@@ -335,6 +382,8 @@ class TestPyramid:
 
         with patch.object(strat, "_next_idx", return_value=2):
             strat._check_pyramid("510500.SH", d, pos)
+            assert pos.units == 1          # 已下单未成交：不记账
+            settle(strat, "510500.SH", "add", exec_price=10.6, exec_size=800)
             assert pos.units == 2
 
     def test_not_triggered(self, strat):
@@ -368,16 +417,21 @@ class TestPyramid:
 
 class TestRisk:
     def test_pause_after_losses(self, strat):
-        """连续亏损达阈值 → 该品种暂停。"""
+        """连续亏损达阈值 → 该品种暂停（记账在成交确认后）。"""
         strat._consecutive_losses["510500.SH"] = 7  # 阈值=8
+        pos = strat._positions.open("510500.SH", entry_price=10.0, shares=800,
+                                    n_at_entry=0.5)
         d = strat.datas[0]
         d.close[0] = 8.0  # 亏损
 
-        strat._execute_exit("510500.SH", d,
-            Position(symbol="510500.SH", entry_price=10.0, shares_per_unit=800))
+        strat._execute_exit("510500.SH", d, pos)
 
+        # 已下单未成交：决策链未更新
+        assert strat._paused_until.get("510500.SH") is None
+        settle(strat, "510500.SH", "exit", exec_price=8.0, exec_size=800)
         assert strat._paused_until.get("510500.SH") is not None
         assert strat._my_trades[-1]["was_win"] is False
+        assert not strat._positions.has_position("510500.SH")
 
     def test_concentration_count(self, strat):
         """4品种持仓 → 满足集中度条件。"""
@@ -471,4 +525,129 @@ class TestAlphaWeighting:
 
             strat._check_entry(code, d)
 
+            # 已下单未成交：不记账；成交确认后持仓落地
+            assert not strat._positions.has_position(code)
+            settle(strat, code, "entry", exec_price=10.6, exec_size=800)
             assert strat._positions.has_position(code)
+
+
+# ════════════════════════════════════════════════════════════
+#  记账同步（幽灵持仓修复回归）
+# ════════════════════════════════════════════════════════════
+
+class TestFillSync:
+    """修复幽灵持仓：记账只在 notify_order 收到 Completed 后执行。
+
+    Margin/Rejected/Canceled 不产生持仓；total_shares 永远 = broker 真实成交。
+    """
+
+    def _entry_intent(self, strat):
+        """触发 510500.SH 入场信号，返回该 entry 订单的 ref。"""
+        strat._signals["510500.SH"] = sig(high=10.5, low=10.0, close=10.5)
+        d = strat.datas[0]
+        d.high[0] = 10.6          # > entry_high_20 = 10.4
+        d.close[0] = 10.5
+        with patch.object(strat, "_next_idx", return_value=2):
+            strat._check_entry("510500.SH", d)
+        refs = [r for r, i in strat._order_intents.items()
+                if i["symbol"] == "510500.SH" and i["action"] == "entry"]
+        assert refs, "应产生 entry 意图"
+        return refs[-1]
+
+    def _add_refs(self, strat):
+        return [r for r, i in strat._order_intents.items() if i["action"] == "add"]
+
+    def test_margin_entry_not_booked(self, strat):
+        """入场被 Margin 拒单 → 不产生持仓，golden 记录拒单状态。"""
+        ref = self._entry_intent(strat)
+        strat.notify_order(FakeOrder(ref, FakeOrder.Margin, exec_size=0))
+
+        assert not strat._positions.has_position("510500.SH")
+        assert strat._fill_log[-1]["order_status"] == "Margin"
+        assert strat._fill_log[-1]["shares_executed"] == 0
+
+    def test_completed_entry_books_real_shares(self, strat):
+        """入场 Completed → 持仓按真实成交股数落地，锚价 = 信号日 close。"""
+        ref = self._entry_intent(strat)
+        strat.notify_order(FakeOrder(ref, FakeOrder.Completed,
+                                     exec_size=29200, exec_price=10.6))
+
+        assert strat._positions.has_position("510500.SH")
+        pos = strat._positions.get("510500.SH")
+        assert pos.total_shares == 29200
+        assert pos.entry_price == 10.5       # 决策锚（信号日 close），非成交价 10.6
+
+    def test_rejected_adds_do_not_inflate_then_half_exit_halves_real(self, strat):
+        """核心回归（handoff §5）：3 次被拒加仓不膨胀持仓 → 减半基于真实持仓。
+
+        修复前：3 次 add 无条件 add_unit → total_shares 4×29200 → 减半卖出幻影 58400。
+        """
+        strat.params.pyramid_step = 0.5
+        ref = self._entry_intent(strat)
+        strat.notify_order(FakeOrder(ref, FakeOrder.Completed,
+                                     exec_size=29200, exec_price=10.6))
+        pos = strat._positions.get("510500.SH")
+
+        for i in range(3):
+            strat.datas[0].high[0] = 11.0 + i   # ≥ trigger(units×0.5×0.5 递增)
+            with patch.object(strat, "_next_idx", return_value=2):
+                strat._check_pyramid("510500.SH", strat.datas[0], pos)
+            strat.notify_order(FakeOrder(self._add_refs(strat)[-1],
+                                         FakeOrder.Margin, exec_size=0))
+
+        assert pos.units == 1
+        assert pos.total_shares == 29200       # 被拒加仓不膨胀（修复前是 116800）
+
+        # half_exit：减半基于真实持仓
+        strat.sell = MagicMock()
+        strat._execute_half_exit("510500.SH", strat.datas[0], pos)
+        half_refs = [r for r, i in strat._order_intents.items()
+                     if i["action"] == "half_exit"]
+        strat.notify_order(FakeOrder(half_refs[-1], FakeOrder.Completed,
+                                     exec_size=-14600, exec_price=11.5))
+
+        assert pos.total_shares == 14600
+        assert pos.half_closed is True
+        assert strat._half_exit_events[-1]["shares_exited"] == 14600
+        assert strat._half_exit_events[-1]["shares_remaining"] == 14600
+
+    def test_full_sequence_real_positions(self, strat):
+        """entry → add 成交(units=2) → exit 成交：交易记录/过滤器按真实成交。"""
+        strat.params.pyramid_step = 0.5
+        ref = self._entry_intent(strat)
+        strat.notify_order(FakeOrder(ref, FakeOrder.Completed,
+                                     exec_size=800, exec_price=10.6))
+        pos = strat._positions.get("510500.SH")
+
+        strat.datas[0].high[0] = 10.8   # ≥ 10.5 + 1×0.5×0.5 = 10.75
+        with patch.object(strat, "_next_idx", return_value=2):
+            strat._check_pyramid("510500.SH", strat.datas[0], pos)
+        strat.notify_order(FakeOrder(self._add_refs(strat)[-1], FakeOrder.Completed,
+                                     exec_size=800, exec_price=10.7))
+        assert pos.units == 2
+        assert pos.total_shares == 1600
+
+        d = strat.datas[0]
+        d.close[0] = 11.0               # 盈利锚
+        strat._execute_exit("510500.SH", d, pos)
+        exit_refs = [r for r, i in strat._order_intents.items()
+                     if i["action"] == "exit"]
+        strat.notify_order(FakeOrder(exit_refs[-1], FakeOrder.Completed,
+                                     exec_size=-1600, exec_price=11.1))
+
+        assert len(strat._my_trades) == 1
+        t = strat._my_trades[-1]
+        assert t["shares"] == 1600
+        assert t["was_win"] is True     # (11.0 - 10.5) × 1600 > 0（锚-锚口径）
+        assert strat._filter._states["510500.SH"].last_trade_was_win is True
+        assert not strat._positions.has_position("510500.SH")
+
+    def test_notify_order_status_dispatch(self, strat):
+        """Rejected 不记账，同 ref 后续 Completed 才记账。"""
+        ref = self._entry_intent(strat)
+        strat.notify_order(FakeOrder(ref, FakeOrder.Rejected, exec_size=0))
+        assert not strat._positions.has_position("510500.SH")
+
+        strat.notify_order(FakeOrder(ref, FakeOrder.Completed,
+                                     exec_size=800, exec_price=10.6))
+        assert strat._positions.has_position("510500.SH")
