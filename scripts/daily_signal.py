@@ -84,10 +84,12 @@ WEIGHT_MULTIPLIERS = CONFIG.get("weighting", {}).get("weight_multipliers", {})
 
 def _default_state() -> dict:
     return {
+        "schema": "C1",                  # 方案丙: 双价字段拆分 + was_win 锚口径语义
         "equity": INITIAL_CASH,
         "cash": INITIAL_CASH,
         "positions": [],
         "trade_history": [],
+        "add_events": [],                # 方案丙: 加仓事件审计（逐笔成交明细）
         "signal_filter": {},
         "consecutive_losses": {},
         "buy_today": {},
@@ -95,6 +97,7 @@ def _default_state() -> dict:
         "half_exit_events": [],
         "paused_until": {},              # S45: 按品种暂停 {symbol: "YYYY-MM-DD"}
         "equity_5day": [],               # S45: 最近5日权益快照 [{date, equity}]
+        "pending_entries": [],           # 拍板1: run() 持久化的待入场决策，供 T+1 settle 消费
     }
 
 
@@ -107,9 +110,17 @@ def load_state() -> dict:
         s.setdefault("half_exit_events", [])
         s.setdefault("paused_until", {})     # S45: 按品种暂停
         s.setdefault("equity_5day", [])      # S45: 5日权益快照
+        s.setdefault("schema", "C1")         # 方案丙: 旧 state 无 schema，按 C1 迁移
+        s.setdefault("add_events", [])       # 方案丙: 加仓审计
+        s.setdefault("pending_entries", [])  # 拍板1: 待入场决策
         for pos in s.get("positions", []):
             if "shares_per_unit" not in pos:
                 pos["shares_per_unit"] = pos.get("shares", 0)
+            # 方案丙: 旧 state 无 fill_price/avg_cost，回填为 entry_price（历史按锚价成交的近似）
+            if "fill_price" not in pos:
+                pos["fill_price"] = pos.get("entry_price", 0)
+            if "avg_cost" not in pos:
+                pos["avg_cost"] = pos.get("fill_price", pos.get("entry_price", 0))
         return s
     s = _default_state()
     save_state(s)
@@ -319,15 +330,18 @@ def should_add(symbol: str, price: float, pos: dict) -> bool:
 def market_equity(state: dict, data_cache: dict | None = None) -> float:
     """账户总权益 = 现金 + 持仓市值。
 
-    data_cache 为 None 时退化为"按持仓 entry_price 估值"（settle 早期阶段，
+    data_cache 为 None 时退化为"按持仓成本估值"（settle 早期阶段，
     数据尚未加载）。有 data_cache 时按最新收盘价估值（run() 主流程）。
+
+    方案丙: 成本价是 avg_cost（真实成交的加权平均），而非 entry_price（决策锚）。
+    旧 state 无 avg_cost/fill_price 时逐级回退到 entry_price 兼容。
     """
     pos_value = 0.0
     for p in state["positions"]:
         if data_cache and p["code"] in data_cache:
             px = float(data_cache[p["code"]]["close"].iloc[-1])
         else:
-            px = float(p["entry_price"])
+            px = float(p.get("avg_cost", p.get("fill_price", p.get("entry_price", 0))))
         pos_value += p["shares"] * px
     return state["cash"] + pos_value
 
@@ -487,6 +501,163 @@ def _enter_pause_for_symbol(state: dict, sym: str, today: date):
 #  主流程
 # ════════════════════════════════════════════════════════════
 
+def _load_data_and_signals(today: date) -> tuple[dict, dict]:
+    """加载截至 today 的数据并对齐到公共日期，计算信号。返回 (data_cache, sig_cache)。
+
+    B10修复: 只 ffill 不 bfill（对齐回测 align_to_common_dates，避免未来数据回填到上市前）。
+    """
+    data_cache = {}
+    sig_cache = {}
+    raw_dfs = {}
+    for sym in ETFS:
+        df = get_data_for(sym)
+        if df is None or len(df) < 100:
+            continue
+        df = df[df["date"] <= pd.Timestamp(today)].reset_index(drop=True)
+        if len(df) < 100:
+            continue
+        raw_dfs[sym] = df
+
+    if raw_dfs:
+        all_dates = sorted(set.union(*(set(df["date"].dropna()) for df in raw_dfs.values())))
+        all_dates = pd.DatetimeIndex(all_dates)
+        for sym in ETFS:
+            if sym not in raw_dfs:
+                continue
+            df = raw_dfs[sym].set_index("date").reindex(all_dates)
+            df = df.ffill()
+            df = df.reset_index().rename(columns={"index": "date"})
+            data_cache[sym] = df
+            sig_cache[sym] = compute_signals(df)
+    return data_cache, sig_cache
+
+
+def decide(state: dict, data_cache: dict, sig_cache: dict, today: date) -> dict:
+    """当日决策核心（纯逻辑：不打印/不读写文件/不取系统时钟）。
+
+    供 run()（实时）与 verify_daily_vs_backtest（逐日重放）复用。
+    原地更新 state（持仓 high_since_entry/protection_activated、equity、equity_5day、
+    buy_today/last_signal_date、pending_entries、signal_filter rejections）。
+    返回 {exit_signals, add_actions, entry_actions, global_paused}。
+    """
+    today_str = today.isoformat()
+
+    # 跨日清空 buy_today（对齐策略核心 _is_new_day + _buy_today.clear）
+    if state.get("last_signal_date", "") != today_str:
+        state["buy_today"] = {}
+        state["last_signal_date"] = today_str
+
+    sizing_equity = market_equity(state, data_cache)
+    sim_cash = state["cash"]
+
+    # ── 退出检查（仅记录信号，不自动执行）──
+    exit_signals = []
+    for pos in state["positions"]:
+        sym = pos["code"]
+        if sym not in data_cache:
+            continue
+        df = data_cache[sym]
+        sig = sig_cache[sym]
+        low = df["low"].iloc[-1]
+        close = df["close"].iloc[-1]
+        # 更新持仓期最高价（利润保护用）
+        high_today = df["high"].iloc[-1]
+        if high_today > pos.get("high_since_entry", 0):
+            pos["high_since_entry"] = high_today
+        exit_type = check_exit(sym, low, close, sig, state, pos)
+        if exit_type == "full":
+            exit_signals.append({
+                "code": sym, "type": "full", "shares": pos["shares"],
+                "entry_price": pos["entry_price"], "exit_price": float(close),
+            })
+        elif exit_type == "half":
+            exit_signals.append({
+                "code": sym, "type": "half", "shares": pos["shares"] // 2,
+                "entry_price": pos["entry_price"], "exit_price": float(close),
+            })
+
+    # ── 加仓检查（仅记录信号，不修改持仓；现金不足整单跳过，对齐回测 broker）──
+    add_actions = []
+    exiting_symbols = {e["code"] for e in exit_signals}
+    for pos in state["positions"]:
+        sym = pos["code"]
+        if sym in exiting_symbols or sym not in data_cache:
+            continue
+        df = data_cache[sym]
+        sig = sig_cache[sym]
+        n = sig.get("n")
+        if n is None or n <= 0:
+            continue
+        high = df["high"].iloc[-1]
+        close = df["close"].iloc[-1]
+        if should_add(sym, high, pos):
+            shares = pos.get("shares_per_unit", pos["shares"])
+            if shares <= 0:
+                continue
+            if sim_cash < shares * close:
+                continue
+            sim_cash -= shares * close
+            add_actions.append({"symbol": sym, "shares": shares,
+                                "units": pos["units"] + 1, "price": close})
+
+    # ── 5日回撤全局暂停检查 ──
+    state["equity"] = market_equity(state, data_cache)
+    _update_equity_snapshot(state, today_str, state["equity"])
+    global_paused = _check_5day_drawdown_pause(state, state["equity"])
+
+    # ── 入场检查（暂停期不产生新入场）──
+    entry_actions = []
+    if not global_paused:
+        for sym in ETFS:
+            if sym not in data_cache:
+                continue
+            if any(p["code"] == sym for p in state["positions"]):
+                continue
+            if _is_symbol_paused(state, sym, today):
+                continue
+            df = data_cache[sym]
+            sig = sig_cache[sym]
+            close = df["close"].iloc[-1]
+            if should_enter(sym, close, sig, state):
+                n = sig.get("n")
+                if n is None or n <= 0:
+                    continue
+                _fade = calc_fade(state)
+                _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
+                shares = calc_shares(sizing_equity, n, close, max_cash=sim_cash,
+                                     fade=_fade, weight_mult=_weight_mult)
+                if shares <= 0:
+                    continue
+                shares = _check_risk_limits(shares, n, close, sizing_equity, state, sym)
+                if shares <= 0:
+                    continue
+                sim_cash -= shares * close
+                pos = {
+                    "code": sym, "direction": "long", "entry_date": today_str,
+                    "entry_price": float(close),   # 方案丙: 决策锚=信号日 close
+                    "fill_price": None, "avg_cost": None,
+                    "shares": shares, "shares_per_unit": shares, "units": 1,
+                    "n_at_entry": float(n), "trail_high": float(close),
+                    "high_since_entry": float(close), "half_closed": False,
+                    "protection_activated": False,
+                }
+                entry_actions.append(pos)
+
+    # ── 拍板1: 持久化待入场决策（供 T+1 settle 消费）──
+    state["pending_entries"] = [
+        {"code": e["code"], "signal_date": today_str,
+         "anchor": e["entry_price"], "n_at_entry": e["n_at_entry"], "shares": e["shares"]}
+        for e in entry_actions
+    ]
+
+    return {
+        "exit_signals": exit_signals,
+        "add_actions": add_actions,
+        "entry_actions": entry_actions,
+        "global_paused": global_paused,
+    }
+
+
 def run():
     today = date.today()
     today_str = today.isoformat()
@@ -509,177 +680,21 @@ def run():
         print("  [ERROR] 无可用数据，请先运行 py scripts/pull_data.py")
         return
 
-    # 加载数据并计算信号（先全部加载，再对齐到公共日期，避免索引错位）
-    data_cache = {}
-    sig_cache = {}
-    raw_dfs = {}
-    for sym in ETFS:
-        df = get_data_for(sym)
-        if df is None or len(df) < 100:
-            continue
-        df = df[df["date"] <= pd.Timestamp(today)].reset_index(drop=True)
-        if len(df) < 100:
-            continue
-        raw_dfs[sym] = df
-
-    if raw_dfs:
-        # 对齐到公共日期
-        all_dates = sorted(set.union(*(set(df["date"].dropna()) for df in raw_dfs.values())))
-        all_dates = pd.DatetimeIndex(all_dates)
-        for sym in ETFS:
-            if sym not in raw_dfs:
-                continue
-            df = raw_dfs[sym].set_index("date").reindex(all_dates)
-            df = df.ffill().bfill()
-            df = df.reset_index().rename(columns={"index": "date"})
-            data_cache[sym] = df
-            sig_cache[sym] = compute_signals(df)
-
+    data_cache, sig_cache = _load_data_and_signals(today)
     if not data_cache:
         print("\n  [ERROR] 无可用数据，请先运行 py scripts/pull_data.py 拉取数据")
         return
 
-    # ── V5.17: 入场前先确定 sizing 基数 = equity（账户总权益）──
-    # 多笔入场共享同一 equity 基数（对齐 turtle_core：1% 风险基于净值，
-    # 不是基于"买入后剩余的现金"）。同时用 sim_cash 模拟多笔入场的现金
-    # 扣减，作为先到先得（配置顺序）的现金上限兜底。
-    sizing_equity = market_equity(state, data_cache)
-    sim_cash = state["cash"]
-
-    # ══════════════════════════════════════════════════════
-    # 退出检查（仅记录信号，不自动执行）
-    # ══════════════════════════════════════════════════════
-    exit_signals = []
-    for pos in state["positions"]:
-        sym = pos["code"]
-        if sym not in data_cache:
-            continue
-        df = data_cache[sym]
-        sig = sig_cache[sym]
-        low = df["low"].iloc[-1]
-        close = df["close"].iloc[-1]
-
-    # ★★★ 修复 Bug 1：更新持仓期最高价 ★★★
-        high_today = df["high"].iloc[-1]
-        if high_today > pos.get("high_since_entry", 0):
-            pos["high_since_entry"] = high_today
-
-        exit_type = check_exit(sym, low, close, sig, state, pos)
-    # ... 后续代码不变
-
-        if exit_type == "full":
-            exit_signals.append({
-                "code": sym, "type": "full",
-                "shares": pos["shares"],
-                "entry_price": pos["entry_price"],
-                "exit_price": float(close),
-            })
-        elif exit_type == "half":
-            # B10修复: 减半同样仅提示，结算统一走 --settle-half。
-            # 此前 run() 直接减仓+记账，与 full 仅提示不对称，且与 --settle-half 双重记账。
-            half_shares = pos["shares"] // 2
-            exit_signals.append({
-                "code": sym, "type": "half",
-                "shares": half_shares,
-                "entry_price": pos["entry_price"],
-                "exit_price": float(close),
-            })
-
-    # ══════════════════════════════════════════════════════
-    # 加仓检查（仅记录信号，不修改持仓；结算统一走 --settle-add）
-    # ══════════════════════════════════════════════════════
-    # B2/B3/B4修复: 此前加仓信号直接写入 state 且不扣现金，导致 run() 之后
-    # 账目失真、仓位可突破本金。现与回测 broker 对齐——现金不足整单跳过，
-    # 通过的成本占用计入 sim_cash，供后续入场检查先到先得。
-    add_actions = []
-    exiting_symbols = {e["code"] for e in exit_signals}
-    for pos in state["positions"]:
-        sym = pos["code"]
-        if sym in exiting_symbols or sym not in data_cache:
-            continue
-        df = data_cache[sym]
-        sig = sig_cache[sym]
-        n = sig.get("n")
-        if n is None or n <= 0:
-            continue
-        high = df["high"].iloc[-1]
-        close = df["close"].iloc[-1]
-        if should_add(sym, high, pos):
-            # V5.16: 加仓股数复用初始 shares_per_unit（对齐策略核心 pos.shares_per_unit）
-            shares = pos.get("shares_per_unit", pos["shares"])
-            if shares <= 0:
-                continue
-            cost = shares * close
-            if sim_cash < cost:
-                print(f"  [风控] {sym} 加仓信号现金不足 (需 {cost:,.0f}，可用 {sim_cash:,.0f})，跳过")
-                continue
-            sim_cash -= cost
-            add_actions.append({"symbol": sym, "shares": shares,
-                                "units": pos["units"] + 1, "price": close})
-
-    # ══════════════════════════════════════════════════════
-    # S45: 5日回撤全局暂停检查（对齐 turtle_trading._check_5day_drawdown）
-    # ══════════════════════════════════════════════════════
-    # B7修复: 快照必须用当日权益（最新收盘价估值），此前用 state 中
-    # 昨天保存的 equity，回撤监控整体错位一天。
-    state["equity"] = market_equity(state, data_cache)
-    _update_equity_snapshot(state, today_str, state["equity"])
-    global_paused = _check_5day_drawdown_pause(state, state["equity"])
+    # ── 当日决策（exit/add/entry/global_paused），逻辑见 decide() ──
+    result = decide(state, data_cache, sig_cache, today)
+    exit_signals = result["exit_signals"]
+    add_actions = result["add_actions"]
+    entry_actions = result["entry_actions"]
+    global_paused = result["global_paused"]
     if global_paused:
         print(f"  [风控] 5日回撤超{MAX_5DAY_DRAWDOWN*100:.0f}%，全局暂停交易")
         save_state(state)
         return
-
-    # ══════════════════════════════════════════════════════
-    # 入场检查
-    # ══════════════════════════════════════════════════════
-    entry_actions = []
-    for sym in ETFS:
-        if sym not in data_cache:
-            continue
-        # 已有持仓
-        if any(p["code"] == sym for p in state["positions"]):
-            continue
-        # S45: 品种暂停检查（对齐 turtle_trading._check_entry pause 逻辑）
-        if _is_symbol_paused(state, sym, today):
-            continue
-        df = data_cache[sym]
-        sig = sig_cache[sym]
-        close = df["close"].iloc[-1]
-        if should_enter(sym, close, sig, state):
-            n = sig.get("n")
-            if n is None or n <= 0:
-                continue
-            # V5.17: sizing 基于 equity（多笔入场共享同一基数），
-            #        sim_cash 作为现金上限兜底（配置顺序先到先得）。
-            # V6.2: 集中度衰减
-            _fade = calc_fade(state)
-            _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
-            shares = calc_shares(sizing_equity, n, close, max_cash=sim_cash, fade=_fade, weight_mult=_weight_mult)
-            if shares <= 0:
-                continue
-            # V6.2: 单品种 + 全账户风控校验
-            shares = _check_risk_limits(shares, n, close, sizing_equity, state, sym)
-            if shares <= 0:
-                continue
-            sim_cash -= shares * close          # 模拟本笔占用，供后续入场兜底
-            entry_high = sig.get("entry_high_20", close)
-            stop_low = sig.get("stop_low_10", close * 0.9)
-            pos = {
-                "code": sym,
-                "direction": "long",
-                "entry_date": today_str,
-                "entry_price": float(close),
-                "shares": shares,
-                "shares_per_unit": shares,      # V5.16: 初始单位股数（加仓复用）
-                "units": 1,
-                "n_at_entry": float(n),
-                "trail_high": float(close),
-                "high_since_entry": float(close),  # 利润保护用
-                "half_closed": False,               # 利润保护用
-                "protection_activated": False,      # ★ 新增初始化
-            }
-            entry_actions.append(pos)
 
     # ══════════════════════════════════════════════════════
     # 打印输出
@@ -805,40 +820,119 @@ def run():
     print()
 
     # V5.16: 保存 state（SignalFilter 连续拒绝计数需跨 run() 持久化）
+    # 注: pending_entries 已在 decide() 内持久化。
     save_state(state)
 
 
+# ════════════════════════════════════════════════════════════
+#  方案丙: 结算解析 + 决策锚价派生
+#  （决策锚价 = 信号日 close，驱动 should_add/check_exit/was_win；
+#    成交价 fill = 真实成交，驱动 cash/equity。二者显式分离。）
+# ════════════════════════════════════════════════════════════
+
+def _parse_settle_part(part: str) -> tuple[str, float, int | None]:
+    """解析 'symbol=fill[:shares]' → (symbol, fill_price, shares_or_None)。
+
+    方案丙: 用户只传真实成交价(fill)；决策锚价由 _anchor_close 从数据派生。
+    可选 :shares 显式指定成交股数，用于消除 settle 重算导致的预览/结算漂移(#4)。
+    """
+    sym, sep, rest = part.strip().partition("=")
+    if not sep:
+        raise ValueError(f"格式错误: {part!r}，应为 symbol=price[:shares]")
+    sym = sym.strip().upper()
+    if not sym.endswith((".SH", ".SZ")):
+        matched = [c for c in ETFS if c.startswith(sym + ".")]
+        sym = matched[0] if matched else sym + ".SH"
+    price_str, _, shares_str = rest.partition(":")
+    try:
+        price = float(price_str.strip())
+    except ValueError:
+        raise ValueError(f"价格格式错误: {price_str!r}")
+    shares: int | None = None
+    if shares_str.strip():
+        try:
+            shares = int(shares_str.strip())
+        except ValueError:
+            raise ValueError(f"股数格式错误: {shares_str!r}")
+    return sym, price, shares
+
+
+def _anchor_close(symbol: str, fill_date) -> float | None:
+    """决策锚价 = fill_date 之前最近一个交易日的收盘价。
+
+    回测: 信号在 bar T 生成（决策锚=T close），订单 T+1 open 成交。
+    daily_signal 在 T+1 日 settle → 锚价 = T close = fill_date 前最后一根 bar 的 close。
+    数据未更新到 T+1 时同样得到 T close，结果稳健。
+    """
+    df = get_data_for(symbol)
+    if df is None:
+        return None
+    sub = df[df["date"] < pd.Timestamp(fill_date)]
+    if sub.empty:
+        return None
+    return float(sub["close"].iloc[-1])
+
+
+def _take_pending(state: dict, sym: str, today: date) -> dict | None:
+    """取出 sym 最新一条未过期的待入场决策；过期(>2交易日)丢弃+告警；无记录返回 None。
+
+    拍板1: settle 消费顺序 = pending 记录 → 现算派生(告警)。
+    返回 {code, signal_date, anchor, n_at_entry, shares} 或 None。
+    """
+    pendings = [p for p in state.get("pending_entries", []) if p["code"] == sym]
+    if not pendings:
+        return None
+    p = pendings[-1]
+    age = int(np.busday_count(str(p["signal_date"]), today.isoformat()))
+    if age > 2:
+        state["pending_entries"] = [q for q in state.get("pending_entries", []) if q is not p]
+        print(f"  [告警] {sym} 入场信号已过期({age}交易日>2)，丢弃 pending，按现算处理")
+        return None
+    return p
+
+
 def cmd_settle(state: dict, settle_str: str):
-    """记录实际成交价，确认入场。未持仓的符号会自动创建持仓。"""
+    """记录实际成交价，确认入场。未持仓的符号会自动创建持仓。
+
+    方案丙: 用户只传真实成交价(fill)，可选 :shares 显式指定股数；
+    决策锚价(entry_price)由脚本从数据派生（_anchor_close）。
+    """
     today_str = date.today().isoformat()
     # V5.17: sizing 基数 = equity（账户总权益），多笔入场共享同一基数，
-    #        与 run() 预览一致。settle 早期无 data_cache，按 entry_price 估值。
+    #        与 run() 预览一致。settle 早期无 data_cache，按持仓成本估值。
     sizing_equity = market_equity(state)
     for part in settle_str.split(","):
         part = part.strip()
-        if "=" not in part:
-            print(f"  ⚠ 格式错误: {part}，应为 symbol=price")
+        if not part:
             continue
-        sym, price_str = part.split("=", 1)
-        sym = sym.strip().upper()
-        if not sym.endswith((".SH", ".SZ")):
-            matched = [c for c in ETFS if c.startswith(sym + ".")]
-            sym = matched[0] if matched else sym + ".SH"
         try:
-            price = float(price_str)
-        except ValueError:
-            print(f"  ⚠ 价格格式错误: {price_str}")
+            sym, price, user_shares = _parse_settle_part(part)
+        except ValueError as e:
+            print(f"  ⚠ {e}")
             continue
 
         pos = next((p for p in state["positions"] if p["code"] == sym), None)
         if pos:
-            # 已有持仓 → 平仓
-            exit_price = price
-            gross_pnl = (exit_price - pos["entry_price"]) * pos["shares"]
-            fee = pos["shares"] * pos["entry_price"] * (COMMISSION + SLIPPAGE) \
-                + pos["shares"] * exit_price * (COMMISSION + SLIPPAGE)
-            net_pnl = gross_pnl - fee
-            was_win = net_pnl > 0
+            # ── 已有持仓 → 平仓（方案丙三口径 PnL）──
+            # 拍板1: 有持仓且有 pending 入场信号 → 意图存疑，告警并按平仓处理
+            if any(p["code"] == sym for p in state.get("pending_entries", [])):
+                print(f"  [告警] {sym} 存在 pending 入场信号但已有持仓，按平仓处理（忽略 pending）")
+            exit_fill = price
+            exit_anchor = _anchor_close(sym, date.today())
+            if exit_anchor is None:
+                exit_anchor = exit_fill  # 无历史数据兜底
+            entry_anchor = pos["entry_price"]
+            entry_fill = pos.get("fill_price", pos["entry_price"])
+            avg_cost = pos.get("avg_cost", entry_fill)
+            shares = pos["shares"]
+            # ① 决策口径（锚-锚 gross）→ 驱动 was_win / SignalFilter / 连亏暂停
+            pnl_anchor = (exit_anchor - entry_anchor) * shares
+            # ② 真实盈亏（fill-fill gross，基于加权平均成本）
+            pnl_money = (exit_fill - avg_cost) * shares
+            # ③ 现金流水：退出侧费用（入场费用已在入场时扣）
+            fee = shares * exit_fill * (COMMISSION + SLIPPAGE)
+            net_money = pnl_money - fee
+            was_win = pnl_anchor > 0   # 对齐回测(锚-锚 gross > 0)
             record_trade_result(state, sym, was_win)
             cl = state["consecutive_losses"].get(sym, 0)
             if was_win:
@@ -848,18 +942,37 @@ def cmd_settle(state: dict, settle_str: str):
                 # S45: 连续亏损暂停（对齐 turtle_trading._enter_pause）
                 if cl + 1 >= MAX_CONSECUTIVE_LOSSES:
                     _enter_pause_for_symbol(state, sym, date.today())
-            state["cash"] += pos["shares"] * exit_price * (1 - COMMISSION - SLIPPAGE)
+            state["cash"] += shares * exit_fill * (1 - COMMISSION - SLIPPAGE)
             state["trade_history"].append({
                 "symbol": sym, "direction": "long",
                 "entry_date": pos["entry_date"], "exit_date": today_str,
-                "entry_price": pos["entry_price"], "exit_price": exit_price,
-                "shares": pos["shares"], "pnl": round(net_pnl, 2), "was_win": was_win,
+                "entry_price": entry_anchor,       # 决策锚
+                "entry_fill": entry_fill,           # 真实成交
+                "exit_price": exit_anchor,          # 决策锚
+                "exit_fill": exit_fill,             # 真实成交
+                "shares": shares,
+                "pnl_anchor": round(pnl_anchor, 2),
+                "pnl_money": round(net_money, 2),
+                "pnl": round(net_money, 2),         # 兼容旧字段(净额)
+                "was_win": was_win,
             })
             state["positions"].remove(pos)
-            # V5.17: equity 统一由 market_equity 计算（此处平仓后无持仓，等于 cash）
             state["equity"] = market_equity(state)
-            print(f"  [OK] {sym} 平仓: {pos['shares']}股 @ {exit_price:.3f} PnL={net_pnl:+,.0f}")
+            print(f"  [OK] {sym} 平仓: {shares}股 @ 成交{exit_fill:.3f} "
+                  f"锚PnL={pnl_anchor:+,.0f} 实PnL={net_money:+,.0f}")
         else:
+            # ── 新开仓（拍板1: pending 优先 → 现算派生告警）──
+            pending = _take_pending(state, sym, date.today())
+            if pending is None:
+                print(f"  [告警] {sym} 无未过期入场信号(off-signal)，按现算派生记录")
+
+            # 决策锚：pending 优先（信号日 close），否则现算派生
+            anchor = pending["anchor"] if pending else _anchor_close(sym, date.today())
+            if anchor is None:
+                print(f"  [WARN] {sym} 无法派生决策锚价（无历史数据），无法入场")
+                continue
+
+            # 加载数据（用于入场日高点种子）
             df = get_data_for(sym)
             if df is None or len(df) < 100:
                 print(f"  [WARN] {sym} 无足够数据，无法入场")
@@ -868,42 +981,73 @@ def cmd_settle(state: dict, settle_str: str):
             if len(df) < 100:
                 print(f"  [WARN] {sym} 截断后数据不足，无法入场")
                 continue
-            sig = compute_signals(df)
-            n = sig.get("n")
-            if n is None or n <= 0:
-                print(f"  [WARN] {sym} ATR 计算异常，无法入场")
-                continue
+            # 入场日高点（settle 于 T+1 晚间，末行即 T+1；数据未更新时退化为锚价）
+            fill_high = float(df["high"].iloc[-1])
+
+            # N：pending 优先（信号日 N，根治 #4/未决项#2 重算漂移），否则现算
+            if pending is not None:
+                n = pending["n_at_entry"]
+            else:
+                sig = compute_signals(df)
+                n = sig.get("n")
+                if n is None or n <= 0:
+                    print(f"  [WARN] {sym} ATR 计算异常，无法入场")
+                    continue
+
             _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
-            shares = calc_shares(sizing_equity, n, price, max_cash=state["cash"], fade=calc_fade(state), weight_mult=_weight_mult)
-            if shares <= 0:
-                print(f"  [WARN] {sym} 可买股数为 0，无法入场")
-                continue
-            # V6.2: 单品种 + 全账户风控校验
-            shares = _check_risk_limits(shares, n, price, sizing_equity, state, sym)
-            if shares <= 0:
-                print(f"  [WARN] {sym} 风控校验未通过，无法入场")
-                continue
+            # 股数：显式 :shares > pending 预览 > 现算重算
+            if user_shares is not None and user_shares > 0:
+                # 交易已发生，记录现实：不拒单、不缩股，仅告警与建议的偏差
+                shares = user_shares
+                if pending is not None:
+                    _suggested = pending["shares"]
+                else:
+                    _suggested = calc_shares(sizing_equity, n, anchor, max_cash=state["cash"],
+                                             fade=calc_fade(state), weight_mult=_weight_mult)
+                    _suggested = _check_risk_limits(_suggested, n, anchor, sizing_equity, state, sym)
+                if shares > _suggested:
+                    print(f"  [告警] {sym} 显式股数 {shares} 超过建议 {_suggested}，已按实际成交记录")
+            elif pending is not None:
+                shares = pending["shares"]
+            else:
+                shares = calc_shares(sizing_equity, n, anchor, max_cash=state["cash"],
+                                     fade=calc_fade(state), weight_mult=_weight_mult)
+                if shares <= 0:
+                    print(f"  [WARN] {sym} 可买股数为 0，无法入场")
+                    continue
+                # V6.2: 单品种 + 全账户风控校验
+                shares = _check_risk_limits(shares, n, anchor, sizing_equity, state, sym)
+                if shares <= 0:
+                    print(f"  [WARN] {sym} 风控校验未通过，无法入场")
+                    continue
+
+            # 未决项#3: 种子含入场日高点，避免漏计 T+1 大涨 → 利润保护系统性低估
+            seed_high = max(float(anchor), float(price), fill_high)
             pos = {
                 "code": sym,
                 "direction": "long",
                 "entry_date": today_str,
-                "entry_price": price,
+                "entry_price": float(anchor),   # 决策锚（信号日 close）
+                "fill_price": float(price),     # 真实成交价（现金流）
+                "avg_cost": float(price),       # 平均成本（首笔=成交价）
                 "shares": shares,
                 "shares_per_unit": shares,      # V5.16: 初始单位股数
                 "units": 1,
                 "n_at_entry": float(n),
-                "trail_high": price,
-                "high_since_entry": price,           # 利润保护用
-                "half_closed": False,                # 利润保护用
-                "protection_activated": False,       # ★ 新增初始化
+                "trail_high": seed_high,
+                "high_since_entry": seed_high,   # 利润保护用（含入场日高点）
+                "half_closed": False,
+                "protection_activated": False,
             }
             state["positions"].append(pos)
             state["cash"] -= shares * price * (1 + COMMISSION + SLIPPAGE)
-            # V5.17: equity 统一由 market_equity 计算（刚入场按 entry_price 估值）
             state["equity"] = market_equity(state)
             state["buy_today"][sym] = True
             _get_sf(state, sym)["rejections"] = 0
-            print(f"  [OK] {sym} 确认入场: {shares}股 @ {price:.3f} (N={n:.4f})")
+            # 拍板1: 消费掉已落地的 pending，避免次日误判为"有持仓且有 pending"
+            if pending is not None:
+                state["pending_entries"] = [q for q in state.get("pending_entries", []) if q is not pending]
+            print(f"  [OK] {sym} 确认入场: {shares}股 @ 成交{price:.3f} (锚{anchor:.3f} N={n:.4f})")
 
     save_state(state)
 
@@ -924,22 +1068,19 @@ def cmd_status(state: dict):
 
 
 def cmd_settle_half(state: dict, settle_str: str):
-    """记录利润保护减半成交价（平掉一半仓位，不关闭持仓）。"""
+    """记录利润保护减半成交价（平掉一半仓位，不关闭持仓）。
+
+    方案丙: 减半事件同样记录三口径 PnL；was_win 用锚口径(对齐回测 _execute_half_exit)。
+    """
     today_str = date.today().isoformat()
     for part in settle_str.split(","):
         part = part.strip()
-        if "=" not in part:
-            print(f"  ⚠ 格式错误: {part}，应为 symbol=price")
+        if not part:
             continue
-        sym, price_str = part.split("=", 1)
-        sym = sym.strip().upper()
-        if not sym.endswith((".SH", ".SZ")):
-            matched = [c for c in ETFS if c.startswith(sym + ".")]
-            sym = matched[0] if matched else sym + ".SH"
         try:
-            price = float(price_str)
-        except ValueError:
-            print(f"  ⚠ 价格格式错误: {price_str}")
+            sym, price, _shares = _parse_settle_part(part)
+        except ValueError as e:
+            print(f"  ⚠ {e}")
             continue
 
         pos = next((p for p in state["positions"] if p["code"] == sym), None)
@@ -955,13 +1096,22 @@ def cmd_settle_half(state: dict, settle_str: str):
             print(f"  [WARN] {sym} 持仓不足，无法减半")
             continue
 
-        exit_price = price
-        gross_pnl = (exit_price - pos["entry_price"]) * half_shares
-        fee = half_shares * pos["entry_price"] * (COMMISSION + SLIPPAGE) \
-            + half_shares * exit_price * (COMMISSION + SLIPPAGE)
-        net_pnl = gross_pnl - fee
+        exit_fill = price
+        exit_anchor = _anchor_close(sym, date.today())
+        if exit_anchor is None:
+            exit_anchor = exit_fill
+        entry_anchor = pos["entry_price"]
+        avg_cost = pos.get("avg_cost", pos.get("fill_price", pos["entry_price"]))
+        # ① 决策口径（锚-锚 gross）
+        pnl_anchor = (exit_anchor - entry_anchor) * half_shares
+        # ② 真实盈亏（fill-fill gross，基于加权平均成本）
+        pnl_money = (exit_fill - avg_cost) * half_shares
+        # ③ 现金流水：退出侧费用（入场费用已在入场时扣）
+        fee = half_shares * exit_fill * (COMMISSION + SLIPPAGE)
+        net_money = pnl_money - fee
+        was_win = pnl_anchor > 0   # 对齐回测(锚-锚 gross > 0)
 
-        state["cash"] += half_shares * exit_price * (1 - COMMISSION - SLIPPAGE)
+        state["cash"] += half_shares * exit_fill * (1 - COMMISSION - SLIPPAGE)
         pos["shares"] -= half_shares
         pos["half_closed"] = True
         # B6修复: 缩减单位股数，对齐回测 reduce_shares（减半后后续加仓量同步减半，
@@ -971,35 +1121,40 @@ def cmd_settle_half(state: dict, settle_str: str):
         state.setdefault("half_exit_events", []).append({
             "symbol": sym, "direction": "long",
             "entry_date": pos["entry_date"], "exit_date": today_str,
-            "entry_price": pos["entry_price"], "exit_price": exit_price,
+            "entry_price": entry_anchor,       # 决策锚
+            "entry_fill": pos.get("fill_price", entry_anchor),
+            "exit_price": exit_anchor,          # 决策锚
+            "exit_fill": exit_fill,             # 真实成交
             "shares_exited": half_shares, "shares_remaining": pos["shares"],
-            "pnl": round(net_pnl, 2), "was_win": net_pnl > 0,
+            "pnl_anchor": round(pnl_anchor, 2),
+            "pnl_money": round(net_money, 2),
+            "pnl": round(net_money, 2),         # 兼容旧字段(净额)
+            "was_win": was_win,
             "holding_days": (date.today() - datetime.strptime(pos["entry_date"], "%Y-%m-%d").date()).days,
         })
 
         state["equity"] = market_equity(state)
-        print(f"  [OK] {sym} 减半: {half_shares}股 @ {exit_price:.3f} PnL={net_pnl:+,.0f} 剩余{pos['shares']}股")
+        print(f"  [OK] {sym} 减半: {half_shares}股 @ 成交{exit_fill:.3f} "
+              f"锚PnL={pnl_anchor:+,.0f} 实PnL={net_money:+,.0f} 剩余{pos['shares']}股")
 
     save_state(state)
 
 
 def cmd_settle_add(state: dict, settle_str: str):
-    """记录加仓成交价（追加一个单位，不改变入场价）。"""
+    """记录加仓成交价（追加一个单位，不改变入场价/决策锚）。
+
+    方案丙: 加仓只影响真实成本 —— 更新 avg_cost(加权平均成本)，
+    不改 entry_price(决策锚) / n_at_entry(加仓步长基准)。
+    """
     today_str = date.today().isoformat()
     for part in settle_str.split(","):
         part = part.strip()
-        if "=" not in part:
-            print(f"  ⚠ 格式错误: {part}，应为 symbol=price")
+        if not part:
             continue
-        sym, price_str = part.split("=", 1)
-        sym = sym.strip().upper()
-        if not sym.endswith((".SH", ".SZ")):
-            matched = [c for c in ETFS if c.startswith(sym + ".")]
-            sym = matched[0] if matched else sym + ".SH"
         try:
-            price = float(price_str)
-        except ValueError:
-            print(f"  ⚠ 价格格式错误: {price_str}")
+            sym, price, user_shares = _parse_settle_part(part)
+        except ValueError as e:
+            print(f"  ⚠ {e}")
             continue
 
         pos = next((p for p in state["positions"] if p["code"] == sym), None)
@@ -1010,7 +1165,7 @@ def cmd_settle_add(state: dict, settle_str: str):
             print(f"  [WARN] {sym} 已达最大单位数 {MAX_UNITS}，无法加仓")
             continue
 
-        add_shares = pos.get("shares_per_unit", pos["shares"])
+        add_shares = user_shares if user_shares is not None else pos.get("shares_per_unit", pos["shares"])
         if add_shares <= 0:
             print(f"  [WARN] {sym} 单位股数异常，无法加仓")
             continue
@@ -1021,10 +1176,21 @@ def cmd_settle_add(state: dict, settle_str: str):
             print(f"  [WARN] {sym} 现金不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，无法加仓")
             continue
 
+        old_shares = pos["shares"]
         pos["shares"] += add_shares
         pos["units"] += 1
+        # 方案丙: 更新加权平均成本（真实成本口径），决策锚 entry_price 不变
+        old_avg = pos.get("avg_cost", pos.get("fill_price", pos["entry_price"]))
+        pos["avg_cost"] = (old_avg * old_shares + price * add_shares) / pos["shares"]
         state["cash"] -= cost * (1 + COMMISSION + SLIPPAGE)
         state["buy_today"][sym] = True
+
+        # 未决项#4: 加仓事件审计（逐笔成交明细，供真实账户对账）
+        state.setdefault("add_events", []).append({
+            "symbol": sym, "date": today_str,
+            "fill": float(price), "add_shares": add_shares,
+            "units_after": pos["units"], "avg_cost_after": round(pos["avg_cost"], 4),
+        })
 
         state["equity"] = market_equity(state)
         print(f"  [OK] {sym} 加仓: +{add_shares}股 @ {price:.3f} (单位{pos['units']}/{MAX_UNITS})")
@@ -1036,11 +1202,11 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="海龟 V6.2 每日信号")
     parser.add_argument("--settle", type=str, default=None,
-                        help="记录成交价: symbol=price[,symbol=price...]")
+                        help="记录成交价: symbol=price[:shares][,symbol=...]")
     parser.add_argument("--settle-half", type=str, default=None,
-                        help="记录利润保护减半成交价: symbol=price[,symbol=price...]")
+                        help="记录利润保护减半成交价: symbol=price[:shares][,symbol=...]")
     parser.add_argument("--settle-add", type=str, default=None,
-                        help="记录加仓成交价: symbol=price[,symbol=price...]")
+                        help="记录加仓成交价: symbol=price[:shares][,symbol=...]")
     parser.add_argument("--status", action="store_true", help="查看持仓状态")
     args = parser.parse_args()
 

@@ -91,6 +91,8 @@ def run_backtest(
     atr_pct_threshold: float = 0.75,  # [S17] 最优阈值
     # ── S19 实验参数 ──
     force_short: bool = False,        # 强制开启做空（T0品种）
+    # ── Phase 0: 黄金参照导出 ──
+    export_golden: Optional[str] = None,   # 成交事件 CSV 路径；None=不导出
 ) -> Optional[dict]:
     """运行海龟策略回测。
 
@@ -253,6 +255,7 @@ def run_backtest(
         use_adaptive_exit=use_adaptive_exit,
         use_atr_pct_filter=use_atr_pct_filter,
         atr_pct_threshold=atr_pct_threshold,
+        golden_output=export_golden,
     )
 
     # ── 添加分析器 ──
@@ -599,6 +602,12 @@ def main():
         default="",
         help="逗号分隔的品种代码，覆盖配置文件（用于单品种筛查回测），如: --symbols 588000.SH",
     )
+    parser.add_argument(
+        "--export-golden",
+        type=str,
+        default=None,
+        help="[Phase0] 导出黄金参照(成交事件CSV)到指定路径，如 results/verification/golden_fills.csv",
+    )
 
     args = parser.parse_args()
 
@@ -646,6 +655,7 @@ def main():
         use_atr_pct_filter=_atr_pct_enabled,
         atr_pct_threshold=_atr_pct_threshold,
         force_short=args.force_short,
+        export_golden=args.export_golden,
     )
 
     if result is None:

@@ -396,3 +396,147 @@ class TestBugRegressions:
         add_lines = [l for l in out.splitlines() if "510500.SH" in l and "加仓" in l]
         assert add_lines, f"应输出 510500.SH 加仓行，实际输出:\n{out}"
         assert "5.000" in add_lines[0], f"加仓价应为当前品种收盘价 5.000，实际行: {add_lines[0]}"
+
+
+# ════════════════════════════════════════════════════════════
+#  方案丙: 双价字段拆分 (S49)
+# ════════════════════════════════════════════════════════════
+
+class TestSchemeCFieldSplit:
+    @staticmethod
+    def _df_ending_at(end="2024-03-01", n=130, close=10.0,
+                       last_close=None, last_high=None) -> pd.DataFrame:
+        dates = pd.date_range(end=end, periods=n, freq="B")
+        c = np.full(n, close, dtype=float)
+        h = np.full(n, close + 0.3, dtype=float)
+        l = np.full(n, close - 0.3, dtype=float)
+        if last_close is not None:
+            c[-1] = last_close
+        if last_high is not None:
+            h[-1] = last_high
+        return pd.DataFrame({
+            "date": dates, "open": c.copy(), "high": h, "low": l,
+            "close": c, "volume": 1e6,
+        })
+
+    def test_entry_splits_anchor_fill_and_seeds_high(self, monkeypatch):
+        """丙: entry_price=锚(信号日close)、fill_price=成交；high_since_entry 含入场日高点(未决项#3)。"""
+        monkeypatch.setattr(ds, "date", _FakeDate)  # today=2024-03-01
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        # 末行(T+1=2024-03-01) close=10.4 high=12.0；倒数第二行(T=2024-02-29) close=10.0 → 锚=10.0
+        df = self._df_ending_at(n=130, close=10.0, last_close=10.4, last_high=12.0)
+        monkeypatch.setattr(ds, "get_data_for", lambda sym: df.copy())
+
+        state = ds._default_state()
+        ds.cmd_settle(state, "510500.SH=10.2:1000")
+
+        p = state["positions"][0]
+        assert p["entry_price"] == 10.0          # 锚 = 信号日 close
+        assert p["fill_price"] == 10.2            # 成交价
+        assert p["avg_cost"] == 10.2
+        assert p["high_since_entry"] == 12.0      # 未决项#3: 含入场日高点
+
+    def test_settle_exit_three_pnl_and_zero_boundary(self, monkeypatch):
+        """丙: 全平三口径分列；pnl_anchor=0 → was_win=False（对齐回测 0>0 为亏）。"""
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        df = self._df_ending_at(n=130, close=10.0)  # 全部 close=10.0 → 锚=10.0
+        monkeypatch.setattr(ds, "get_data_for", lambda sym: df.copy())
+
+        state = ds._default_state()
+        ds.cmd_settle(state, "510500.SH=10.2:1000")   # 入场 锚=10.0 成交=10.2
+        ds.cmd_settle(state, "510500.SH=9.5")         # 平仓 成交=9.5 锚=10.0
+
+        t = state["trade_history"][-1]
+        assert t["pnl_anchor"] == 0.0            # (10.0-10.0)*1000
+        assert t["was_win"] is False              # 0 > 0 → 亏，对齐回测
+        assert t["pnl_money"] < 0                 # fill口径: (9.5-10.2)*1000 - fee < 0
+        assert "entry_fill" in t and "exit_fill" in t
+        # was_win=False 传导到连亏计数
+        assert state["consecutive_losses"]["510500.SH"] == 1
+
+    def test_load_state_backfills_scheme_c(self, monkeypatch):
+        """丙: 旧 state 缺 fill_price/avg_cost/schema/add_events → load 回填。"""
+        import json as _json
+        old = {
+            "equity": 100000, "cash": 100000,
+            "positions": [{"code": "510500.SH", "entry_price": 5.0, "shares": 1000, "shares_per_unit": 1000}],
+            "trade_history": [], "signal_filter": {}, "consecutive_losses": {},
+            "buy_today": {}, "last_signal_date": "", "half_exit_events": [],
+            "paused_until": {}, "equity_5day": [],
+        }
+        p = ROOT / "_tmp_test_state.json"
+        p.write_text(_json.dumps(old), encoding="utf-8")
+        monkeypatch.setattr(ds, "STATE_PATH", p)
+        try:
+            s = ds.load_state()
+        finally:
+            p.unlink(missing_ok=True)
+        assert s["positions"][0]["fill_price"] == 5.0
+        assert s["positions"][0]["avg_cost"] == 5.0
+        assert s["schema"] == "C1"
+        assert "add_events" in s
+
+    def test_market_equity_fallback_uses_avg_cost(self, empty_state):
+        """丙-1: 无 data_cache 时 fallback 用 avg_cost 而非 entry_price。"""
+        empty_state["cash"] = 50000
+        empty_state["positions"] = [{
+            "code": "X", "entry_price": 5.0, "fill_price": 5.2,
+            "avg_cost": 5.4, "shares": 1000,
+        }]
+        assert ds.market_equity(empty_state) == 55400  # 50000 + 1000*5.4
+
+    def test_settle_consumes_pending(self, monkeypatch):
+        """拍板1: settle 优先用 pending 的锚/N/股数（不重算），消费后清空。"""
+        monkeypatch.setattr(ds, "date", _FakeDate)  # today=2024-03-01
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        df = self._df_ending_at(n=130, close=10.0, last_close=10.4, last_high=12.0)
+        monkeypatch.setattr(ds, "get_data_for", lambda sym: df.copy())
+
+        state = ds._default_state()
+        # 模拟 run() 在 2024-02-29 生成的 pending（锚=10.0, N=0.5, 预览股数=1000）
+        state["pending_entries"] = [{
+            "code": "510500.SH", "signal_date": "2024-02-29",
+            "anchor": 10.0, "n_at_entry": 0.5, "shares": 1000,
+        }]
+        ds.cmd_settle(state, "510500.SH=10.2")   # 不带 :shares
+
+        p = state["positions"][0]
+        assert p["entry_price"] == 10.0       # 用 pending 锚，非现算
+        assert p["n_at_entry"] == 0.5         # 用 pending N（未重算）
+        assert p["shares"] == 1000            # 用 pending 预览股数
+        assert state["pending_entries"] == [] # 已消费
+
+    def test_take_pending_expiry(self):
+        """拍板1: 过期(>2交易日)的 pending 被丢弃并返回 None。"""
+        state = ds._default_state()
+        state["pending_entries"] = [{
+            "code": "510500.SH", "signal_date": "2024-02-20",
+            "anchor": 10.0, "n_at_entry": 0.5, "shares": 1000,
+        }]
+        assert ds._take_pending(state, "510500.SH", date(2024, 3, 1)) is None
+        assert state["pending_entries"] == []  # 被丢弃
+
+    def test_run_persists_pending_entries(self, monkeypatch):
+        """拍板1: run() 生成入场信号后，把 pending_entries 落进 state。"""
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "ETFS", ["510500.SH"])
+        monkeypatch.setattr(ds, "check_data_freshness", lambda: date(2024, 3, 1))
+
+        state = ds._default_state()
+        state["last_signal_date"] = "2024-03-01"
+        monkeypatch.setattr(ds, "load_state", lambda: state)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+
+        # 最后一天 close=15 突破 20 日高点（entry_high_20≈10.3）
+        df = _make_ohlc_df(n=100, close=10.0, last_close=15.0, last_high=15.5, last_low=14.8)
+        monkeypatch.setattr(ds, "get_data_for", lambda sym: df.copy())
+
+        ds.run()
+        assert state["pending_entries"], "run() 应持久化 pending_entries"
+        pe = state["pending_entries"][0]
+        assert pe["code"] == "510500.SH"
+        assert pe["signal_date"] == "2024-03-01"
+        assert pe["anchor"] == 15.0           # = 信号日 close
+        assert pe["n_at_entry"] > 0
+        assert pe["shares"] > 0
