@@ -1,6 +1,6 @@
 # 交接文档：daily_signal 与回测一致性验证
 
-> 更新日期：2026-08-21（S51 收尾）
+> 更新日期：2026-08-21（S51 收尾 + 并入 master）
 > 目标读者：明天继续的 agent（或人工复核者）
 > 关联文档：`docs/verification/execution_semantics.md`（执行口径规范）
 
@@ -8,12 +8,12 @@
 
 ## 1. 一句话状态
 
-**S51 sizing 口径对齐已完成——两区间 harness 均 0 缺失 0 多出、信号集合完全一致（rejected 计数与 golden 非 Completed 相等）。** 幽灵持仓（S50）与 sizing 对齐（S51）均已提交。**下一步：Phase 3（run()→settle 闭环断言）。**
+**S51 sizing 口径对齐已完成——两区间 harness 均 0 缺失 0 多出、信号集合完全一致（rejected 计数与 golden 非 Completed 相等）。** 幽灵持仓（S50）与 sizing 对齐（S51）均已提交并吸收进 master。**下一步：Phase 3（run()→settle 闭环断言）。**
 
-已提交：
+已提交（均已并入 master 并推送 origin）：
 - `0d90c7b` S49 — daily_signal×回测一致性验证基础设施（方案丙/拍板1/decide()/golden/harness）
 - `30cb6be` S50 — 修复回测幽灵持仓（记账迁移 notify_order + checksubmit 连坐修复 + 新基线）
-- S51 — sizing 口径对齐（本会话，见 §3）
+- `c0b51cc` S51 — sizing 口径对齐（2026-08-21 fast-forward 并入 master，见 §3）
 
 S51 最终验证结果（`PYTHONIOENCODING=utf-8 py scripts/verify_daily_vs_backtest.py ...`）：
 
@@ -113,19 +113,22 @@ py scripts/daily_signal.py
 
 | 文件 | 提交 | 内容 |
 |---|---|---|
-| `scripts/daily_signal.py` | S49 | 方案丙字段拆分 + 拍板1 pending + decide() 重构 + 未决项#2/#3/#4/#10 |
+| `scripts/daily_signal.py` | S49/S51 | 方案丙字段拆分 + 拍板1 pending + decide() 重构 + 未决项#2/#3/#4/#10；S51 sizing 对齐（去现金预检/减半取整/SignalFilter 顺序/5 日暂停/pending 交易日历/数据守卫） |
 | `scripts/run_backtest.py` | S49 | `--export-golden` CLI |
-| `scripts/verify_daily_vs_backtest.py` | S49 | Phase 2 逐日重放 harness |
-| `tests/test_daily_signal.py` | S49 | +7 条方案丙/拍板1 用例 |
-| `docs/verification/execution_semantics.md` | S49 | 执行口径规范（双价、三口径PnL、pending、golden schema） |
+| `scripts/verify_daily_vs_backtest.py` | S49/S51 | Phase 2 逐日重放 harness；S51 atr_pct 253 根窗口对齐 |
+| `scripts/dry_run_walkforward.py` | S51 | 同步移除 `calc_shares` 的 `max_cash` 调用 |
+| `tests/test_daily_signal.py` | S49/S51 | +7 条方案丙/拍板1 用例；S51 +无现金约束/显式shares/减半取整/预算告警等新用例 |
+| `docs/verification/execution_semantics.md` | S49/S51 | 执行口径规范（双价、三口径PnL、pending、golden schema）；S51 §4 拍板1 sizing 扩展 + §9 坑2 补注 |
 | `strategies/turtle_trading.py` | S50 | 记账迁移 `_apply_fill` + `_checksubmit=False` + intent 扩展 |
 | `tests/test_turtle_strategy.py` | S50 | settle() 辅助 + 4 用例适配 + TestFillSync 5 条 |
 | `CLAUDE.md` | S50 | 绩效行更新（CAGR 9.07%） |
-| `docs/verification/handoff.md` | S50 | 本文档 |
+| `docs/verification/handoff.md` | S50/S51 | 本文档 |
 | `results/verification/golden_fills*.csv` | S50 | 全量 + 2019 区间 golden 参照 |
 
 ---
 
 ## 8. 明天开工的第一件事
+
+> **工作区**：S49-S51 已全部在 master（顶点 `c0b51cc`）并推送 origin，明天直接在 master checkout 上开工（或从 master 新建 worktree）；`worktree-s51-sizing-alignment` 分支已废弃，可 `git worktree remove .claude/worktrees/s51-sizing-alignment` 清理。
 
 > Phase 3：run()→settle 闭环断言。S51 已把 decide() 的信号口径与回测对齐（两区间 harness 0/0），但真实生产 run() 的预览股数与 settle 落地仍可能有偏差（settle 无 pending/过期时现算派生路径、用户显式 :shares 的偏差告警已就位）。Phase 3 断言 preview_shares == settle_shares（有 pending 时恒等），并连续模拟 30 天 cash>=0。相关：`scripts/daily_signal.py` 的 `cmd_settle` 消费 pending 路径与 `run()` 的 pending_entries 落盘（:646-651）。
