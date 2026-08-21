@@ -122,11 +122,21 @@ class TestShouldEnter:
         assert empty_state["signal_filter"]["510500.SH"]["rejections"] == 1
 
     def test_force_release_after_3_rejections(self, empty_state):
-        """连续拒绝 ≥ 3 次 → 强制放行。"""
+        """连续拒绝 ≥ 3 次 → 强制放行（S51: 先比较后递增，对齐 turtle_core.SignalFilter）。"""
+        ds.record_trade_result(empty_state, "510500.SH", was_win=False)
+        empty_state["signal_filter"]["510500.SH"]["rejections"] = 3
+        signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
+        # 第 4 个信号：rejections=3 已达标 → 放行（不归零计数器）
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is True
+        assert empty_state["signal_filter"]["510500.SH"]["rejections"] == 3
+
+    def test_third_signal_still_rejected(self, empty_state):
+        """S51: rejections=2 时第 3 个信号仍拒绝（回测同拍），拒绝后递增到 3。"""
         ds.record_trade_result(empty_state, "510500.SH", was_win=False)
         empty_state["signal_filter"]["510500.SH"]["rejections"] = 2
         signals = {"entry_high_20": 10.5, "atr_pct_252": 0.5}
-        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is True
+        assert ds.should_enter("510500.SH", 10.6, signals, empty_state) is False
+        assert empty_state["signal_filter"]["510500.SH"]["rejections"] == 3
 
 
 # ════════════════════════════════════════════════════════════
@@ -236,9 +246,10 @@ class TestCalcShares:
     def test_zero_n(self):
         assert ds.calc_shares(100000, 0, 10.0) == 0
 
-    def test_cash_cap(self):
-        """现金上限兜底：1300股×10 > 5000 → 缩到 500 股。"""
-        assert ds.calc_shares(100000, 0.5, 10.0, max_cash=5000) == 500
+    def test_raw_below_min_unit_returns_zero(self):
+        """S51: raw < 1 手时返回 0（对齐回测 calc_position_size），不再抬升到 1 手。"""
+        # raw = 1000*0.01/(1.5*0.5) = 13.33 < 100
+        assert ds.calc_shares(1000, 0.5, 10.0) == 0
 
     def test_weight_multiplier(self):
         """权重倍率 0.5 → risk_pct=0.005 → 600 股。"""
@@ -316,21 +327,26 @@ class TestPauseAndDrawdown:
     def test_5day_drawdown_triggered(self):
         state = {"equity_5day": [{"date": str(i), "equity": 100.0} for i in range(5)]}
         # peak=100, today=88 → dd=12% ≥ 10%
-        assert ds._check_5day_drawdown_pause(state, 88.0) is True
+        assert ds._check_5day_drawdown_pause(state, 88.0, date(2024, 1, 15)) is True
+        # S51: 触发时写入全部品种 5 个自然日持续暂停（对齐回测 _check_5day_drawdown）
+        assert state["paused_until"]["510500.SH"] == "2024-01-20"
+        assert state["paused_until"]["513100.SH"] == "2024-01-20"
 
     def test_5day_drawdown_not_triggered(self):
         state = {"equity_5day": [{"date": str(i), "equity": 100.0} for i in range(5)]}
-        assert ds._check_5day_drawdown_pause(state, 92.0) is False
+        assert ds._check_5day_drawdown_pause(state, 92.0, date(2024, 1, 15)) is False
+        assert state.get("paused_until", {}) == {}
 
     def test_5day_drawdown_insufficient(self):
         state = {"equity_5day": [{"date": "0", "equity": 100.0}]}
-        assert ds._check_5day_drawdown_pause(state, 50.0) is False
+        assert ds._check_5day_drawdown_pause(state, 50.0, date(2024, 1, 15)) is False
 
     def test_update_equity_snapshot_trims(self):
-        state = {"equity_5day": [{"date": str(i), "equity": float(i)} for i in range(5)]}
-        ds._update_equity_snapshot(state, "5", 5.0)
-        assert len(state["equity_5day"]) == 5
-        assert state["equity_5day"][-1] == {"date": "5", "equity": 5.0}
+        state = {"equity_5day": [{"date": str(i), "equity": float(i)} for i in range(6)]}
+        ds._update_equity_snapshot(state, "6", 6.0)
+        # S51: 保留最多 6 条（对齐回测 _equity_history）
+        assert len(state["equity_5day"]) == 6
+        assert state["equity_5day"][-1] == {"date": "6", "equity": 6.0}
 
 
 # ════════════════════════════════════════════════════════════
@@ -540,3 +556,176 @@ class TestSchemeCFieldSplit:
         assert pe["anchor"] == 15.0           # = 信号日 close
         assert pe["n_at_entry"] > 0
         assert pe["shares"] > 0
+
+
+# ════════════════════════════════════════════════════════════
+#  S51: sizing 口径对齐（现金约束移除 / 减半取整 / 显式股数不拒单）
+# ════════════════════════════════════════════════════════════
+
+class TestDecideNoCashConstraints:
+    """decide() 不再做现金预检/缩股（对齐回测：信号日全量下单，T+1 由 broker 按真实现金执行）。"""
+
+    @staticmethod
+    def _sig(**kw) -> dict:
+        s = {"n": 0.5, "stop_low_10": 9.0, "entry_high_20": 9.5, "atr_pct_252": 0.5}
+        s.update(kw)
+        return s
+
+    @staticmethod
+    def _df(close: float = 10.0, high: float | None = None, low: float | None = None) -> pd.DataFrame:
+        return pd.DataFrame({
+            "high": [high if high is not None else close + 0.2],
+            "low": [low if low is not None else close - 0.2],
+            "close": [close],
+        })
+
+    @staticmethod
+    def _pos(code="518880.SH", shares=10000, price=10.0, n=0.5) -> dict:
+        return {
+            "code": code, "direction": "long", "entry_date": "2024-02-01",
+            "entry_price": price, "fill_price": price, "avg_cost": price,
+            "shares": shares, "shares_per_unit": shares, "units": 1,
+            "n_at_entry": n, "trail_high": price, "high_since_entry": price,
+            "half_closed": False, "protection_activated": False,
+        }
+
+    def test_entry_full_shares_despite_low_cash(self):
+        """cash 极低时仍按公式输出股数（修复前被 max_cash 兜底压到 0）。"""
+        state = ds._default_state()
+        state["cash"] = 1000.0
+        state["positions"] = [self._pos()]
+        data_cache = {
+            "518880.SH": self._df(10.0),
+            "513100.SH": self._df(10.3, high=10.4),   # 突破 entry_high_20=9.5
+        }
+        sig_cache = {"518880.SH": self._sig(), "513100.SH": self._sig()}
+        result = ds.decide(state, data_cache, sig_cache, date(2024, 3, 1))
+        entries = {e["code"]: e for e in result["entry_actions"]}
+        assert "513100.SH" in entries
+        # equity = 1000 + 10000*10 = 101000 → raw = 101000*0.01/(1.5*0.5) = 1346.67 → 1300
+        assert entries["513100.SH"]["shares"] == 1300
+
+    def test_two_entries_same_day_both_full_shares(self):
+        """同日两品种突破、现金只够一笔：两笔都按公式全量输出（修复前第二笔被累减现金缩股）。"""
+        state = ds._default_state()
+        state["cash"] = 20000.0
+        state["positions"] = [self._pos(shares=8000)]
+        data_cache = {
+            "518880.SH": self._df(10.0),
+            "510500.SH": self._df(10.3, high=10.4),
+            "513100.SH": self._df(10.3, high=10.4),
+        }
+        sig_cache = {sym: self._sig() for sym in data_cache}
+        result = ds.decide(state, data_cache, sig_cache, date(2024, 3, 1))
+        entries = {e["code"]: e["shares"] for e in result["entry_actions"]}
+        # equity = 20000 + 8000*10 = 100000 → raw = 100000*0.01/0.75 = 1333.33 → 1300 × 2
+        assert entries == {"510500.SH": 1300, "513100.SH": 1300}
+
+    def test_add_signal_despite_low_cash(self):
+        """加仓触发且现金不足：仍输出 add 信号（修复前 :597 整单跳过）。"""
+        state = ds._default_state()
+        state["cash"] = 1000.0
+        state["positions"] = [self._pos(code="510500.SH", shares=1000, price=5.0)]
+        data_cache = {"510500.SH": self._df(5.0, high=6.1, low=4.8)}
+        sig_cache = {"510500.SH": self._sig(n=0.5, stop_low_10=4.0)}
+        result = ds.decide(state, data_cache, sig_cache, date(2024, 3, 1))
+        adds = {a["symbol"]: a for a in result["add_actions"]}
+        # threshold = 5 + 1*2.0*0.5 = 6.0；high=6.1 触发；1000 股*5.0 > cash 1000 → 修复前跳过
+        assert adds["510500.SH"]["shares"] == 1000
+
+
+class TestCmdSettleAddExplicitShares:
+    """S51/拍板1: 显式 :shares 表示交易已发生 → 不拒单不缩股；隐式保留 B5 整单拒绝。"""
+
+    @staticmethod
+    def _pos() -> dict:
+        return {
+            "code": "510500.SH", "direction": "long", "entry_date": "2024-02-01",
+            "entry_price": 5.0, "fill_price": 5.1, "avg_cost": 5.1,
+            "shares": 1000, "shares_per_unit": 1000, "units": 1,
+            "n_at_entry": 0.5, "trail_high": 5.0, "high_since_entry": 5.0,
+            "half_closed": False, "protection_activated": False,
+        }
+
+    def test_explicit_shares_records_reality_despite_low_cash(self, monkeypatch, capsys):
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        state = ds._default_state()
+        state["cash"] = 100.0
+        state["positions"] = [self._pos()]
+        ds.cmd_settle_add(state, "510500.SH=6.0:1000")
+        pos = state["positions"][0]
+        assert pos["shares"] == 2000
+        assert pos["units"] == 2
+        assert state["cash"] < 0          # 交易已发生，记录现实
+        assert "预算不足" in capsys.readouterr().out
+
+    def test_implicit_shares_still_rejected(self, monkeypatch, capsys):
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        state = ds._default_state()
+        state["cash"] = 100.0
+        state["positions"] = [self._pos()]
+        ds.cmd_settle_add(state, "510500.SH=6.0")   # 无 :shares → 现算单位股数
+        pos = state["positions"][0]
+        assert pos["shares"] == 1000
+        assert pos["units"] == 1
+        assert state["cash"] == 100.0
+        assert "现金不足" in capsys.readouterr().out
+
+
+class TestCmdSettleHalfSpuRounding:
+    """S51: 减半后 shares_per_unit 无整手 floor（对齐回测 reduce_shares turtle_core.py:847）。"""
+
+    def test_half_keeps_spu_without_lot_floor(self, monkeypatch):
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+        state = ds._default_state()
+        state["positions"] = [{
+            "code": "510500.SH", "direction": "long", "entry_date": "2024-02-01",
+            "entry_price": 5.0, "fill_price": 5.1, "avg_cost": 5.1,
+            "shares": 20200, "shares_per_unit": 10100, "units": 3,
+            "n_at_entry": 0.5, "trail_high": 8.0, "high_since_entry": 8.0,
+            "half_closed": False, "protection_activated": True,
+        }]
+        ds.cmd_settle_half(state, "510500.SH=6.0")
+        pos = state["positions"][0]
+        assert pos["shares"] == 10100
+        # 修复前 max(MIN_UNIT, (10100//2)//100*100) = 5000；回测 max(1, 10100*0.5) = 5050
+        assert pos["shares_per_unit"] == 5050
+        assert pos["half_closed"] is True
+
+
+class TestRunBudgetWarning:
+    """S51: run() 输出预算不足软告警（不缩股）。"""
+
+    def test_budget_warning_printed_for_entry(self, monkeypatch, capsys):
+        monkeypatch.setattr(ds, "date", _FakeDate)
+        monkeypatch.setattr(ds, "ETFS", ["510500.SH", "518880.SH"])
+        monkeypatch.setattr(ds, "check_data_freshness", lambda: date(2024, 3, 1))
+
+        state = ds._default_state()
+        state["last_signal_date"] = "2024-03-01"
+        state["cash"] = 1000.0
+        state["positions"] = [{
+            "code": "518880.SH", "direction": "long", "entry_date": "2024-02-01",
+            "entry_price": 10.0, "fill_price": 10.0, "avg_cost": 10.0,
+            "shares": 10000, "shares_per_unit": 10000, "units": 1,
+            "n_at_entry": 0.5, "trail_high": 10.0, "high_since_entry": 10.0,
+            "half_closed": False, "protection_activated": False,
+        }]
+        monkeypatch.setattr(ds, "load_state", lambda: state)
+        monkeypatch.setattr(ds, "save_state", lambda s: None)
+
+        def fake_get_data(sym):
+            if sym == "510500.SH":
+                # 前 99 根 close=10 → entry_high_20=10；末根 close=10.5 突破
+                return _make_ohlc_df(n=100, close=10.0, last_close=10.5,
+                                     last_high=10.6, last_low=10.2)
+            return _make_ohlc_df(n=100, close=10.0)
+        monkeypatch.setattr(ds, "get_data_for", fake_get_data)
+
+        ds.run()
+        out = capsys.readouterr().out
+        # equity = 1000 + 10000*10 = 101000 → 1300 股*10 = 13000 > cash 1000 → 告警
+        assert "预算不足" in out

@@ -79,8 +79,21 @@ bar T 的 **close**（`turtle_trading.py::_check_entry` `price = data.close[0]`�
   pending，**不再重算**——根治 #4 预览/结算漂移与未决项#1/#2（`n_at_entry` 是加仓/利润保护终身参数）。
 - **消费顺序**：`pending 记录 → 现算派生（告警）`。无 pending 或过期(>2交易日)时打印 off-signal 告警，
   仍按现算派生记录现实（保留"settle 无信号品种"的能力，但明确提示）。
+  - **S51**：过期判定（>2交易日）改用该品种 parquet 交易日历计数（信号日 < d ≤ 成交日）；
+    旧 `np.busday_count` 不含 A 股节假日，春节长假期会误判过期导致 n_at_entry 现算漂移。
+  - **S51**：有 pending 时 settle 不再要求 ≥100 根数据（N/锚均来自 pending，数据仅用于
+    `fill_high` 种子，不足时用成交价兜底）；无 pending 的现算派生保留 100 根守卫（ATR 窗口）。
 - 现算派生锚价用 `_anchor_close()` 取「fill_date 之前最近一个交易日的 close」；标准节奏下恒等于 T close。
 - `:shares` 可选：显式指定时**禁用重算、不拒单、不缩股**（交易已发生，记录现实）；仅当显式股数超过建议（pending 预览或风控建议）时告警（交叉检查1）。未指定时优先 pending 预览，否则重算。
+  - **S51**：此规则扩展至加仓——`cmd_settle_add` 显式 `:shares` 同样不拒单不缩股仅告警；
+    未显式指定（现算单位股数）保留现金整单拒绝（对齐回测 broker 对现算订单的 Margin 拒单）。
+- **S51 sizing 口径（decide 与回测完全一致）**：
+  - `decide()` **无现金预检/缩股**：输出全量公式股数（`calc_shares` 已移除 `max_cash` 兜底与
+    `max(MIN_UNIT,…)` 抬升，raw<1 手返回 0），现金约束交由 T+1 settle 现实（用户实际成交多少记多少）。
+  - `run()` 打印层保留"预算不足"软告警（不缩股），提醒用户 T+1 按实际资金执行。
+  - 减半后 `shares_per_unit = max(1, spu//2)`（对齐回测 reduce_shares，无整手 floor）。
+  - SignalFilter 规则4 先比较后递增（第 4 个信号强制放行，对齐 turtle_core.SignalFilter）。
+  - 5 日回撤全局暂停触发时对全部品种写入 5 个自然日的 `paused_until`（对齐回测 `_check_5day_drawdown`）。
 
 ## 5. 长期代价（必须继承并显式声明的回测怪癖）
 
@@ -129,6 +142,10 @@ Code review 必须核对这一条，防止未来维护者拿锚价去算钱（�
 要点（坑1-3 结论）：
 1. **坑1**：`fill_price` = open 裸价；`commission+slippage=0.00115` 现金层单独扣（daily 侧 `*(1+0.00115)` 对齐）。
 2. **坑2**：`order_status` 暴露 `Margin/Rejected`（如现金不足跳过的加仓/入场），`shares_executed=0` 且 `fill_price` 为空；harness 重放时被拒订单作为事件参与、不产生持仓。
+   - **S51 补注**：daily 侧现金约束已移除（decide 全量输出信号），信号集合与回测订单集合完全一致——
+     harness 的 rejected 计数与 golden 非 Completed 计数相等（全量 1311 = 1311），
+     "golden 被拒但 daily 无对应信号"软报告已清零。回测 broker 的 Margin 拒单由
+     T+1 settle 现实镜像（用户买不起就不 settle；显式 :shares 时记录现实）。
 3. **坑3**：每行同时含 `signal_date` 与 `fill_date`，CSV 已按 `fill_date, symbol, action` 排序，Phase 2 harness 按 `fill_date` 重放。
 4. `shares_executed` 卖出为负（backtrader 符号约定），harness 用 `abs()` 或按 `action` 判断方向。
 5. 末根 bar 的信号无 T+1 成交 → 对应订单 `Canceled`，golden 中可见；与 daily_signal 末日信号不可执行一致。

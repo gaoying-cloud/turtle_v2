@@ -621,7 +621,6 @@ def run_walkforward(start_date: Optional[str] = None,
             sig_cache[sym] = _extract_signals_at(sig_series, sym, date_idx)
 
         sizing_equity = _dry_market_equity(state, data_cache, trading_date)
-        sim_cash = state["cash"]
 
         # ── 1. 退出检查 ──
         exit_signals = []
@@ -686,10 +685,6 @@ def run_walkforward(start_date: Optional[str] = None,
                         "units": pos["units"] + 1, "price": close,
                     })
 
-        # 扣除 pending 加仓的预估现金（防止同日入场+加仓导致现金为负）
-        for aa in add_actions:
-            sim_cash -= aa["shares"] * aa["price"]
-
         # ── 3. 入场检查 ──
         # 临时调整持仓股数以反映 pending 加仓的风险（修复风控低估）
         _add_backup = {}
@@ -720,14 +715,12 @@ def run_walkforward(start_date: Optional[str] = None,
                 _fade = _dry_calc_fade(state)
                 _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
                 shares = calc_shares(sizing_equity, n, close,
-                                     max_cash=sim_cash,
                                      fade=_fade, weight_mult=_weight_mult)
                 if shares <= 0:
                     continue
                 shares = _check_risk_limits(shares, n, close, sizing_equity, state, sym)
                 if shares <= 0:
                     continue
-                sim_cash -= shares * close
                 entry_actions.append({
                     "code": sym,
                     "shares": shares,

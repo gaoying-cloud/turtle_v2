@@ -73,6 +73,7 @@ MAX_PORTFOLIO_RISK = float(RISK.get("max_portfolio_risk", 0.20)) # 全账户风�
 MAX_CONSECUTIVE_LOSSES = int(RISK.get("max_consecutive_losses", 8))  # 连续亏损暂停阈值
 PAUSE_DAYS = int(RISK.get("pause_days", 5))                          # 暂停天数
 MAX_5DAY_DRAWDOWN = float(RISK.get("max_5day_drawdown_pct", 0.10))   # 5日回撤暂停阈值
+GLOBAL_PAUSE_DAYS = 5          # S51: 5日回撤全局暂停持续天数（对齐回测硬编码 5）
 
 # S14: 品种权重倍率，与 config.weighting.weight_multipliers 对齐
 WEIGHT_MULTIPLIERS = CONFIG.get("weighting", {}).get("weight_multipliers", {})
@@ -202,14 +203,18 @@ def compute_signals(df: pd.DataFrame) -> dict:
             last[k] = s
 
     # ── S17：ATR 百分位（取最新 n 值在近 252 日的分位数）──
+    # S51: 窗口 253 根（idx-252 .. idx），对齐回测 _check_entry（turtle_trading.py:630
+    # n_series.iloc[max(0, idx-252):idx+1]）；此前 252 根在边界案例与回测差 1 根，
+    # 导致 ATR 过滤分叉 → SignalFilter 计数漂移。
     n_series = si.get("n_series")
-    if n_series is not None and len(n_series) >= 252:
-        n_window = n_series.iloc[-252:].values
+    if n_series is not None and len(n_series) >= 253:
+        n_window = n_series.iloc[-253:].values
         n_min, n_max = np.nanmin(n_window), np.nanmax(n_window)
         if n_max > n_min:
             n_current = last.get("n")
             if n_current is not None:
-                last["atr_pct_252"] = round((n_current - n_min) / (n_max - n_min), 4)
+                # S51: 不 round（回测用全精度比较，round 会在阈值边界引入分叉）
+                last["atr_pct_252"] = float((n_current - n_min) / (n_max - n_min))
             else:
                 last["atr_pct_252"] = None
         else:
@@ -261,16 +266,15 @@ def should_enter(symbol: str, close: float, signals: dict, state: dict) -> bool:
         # 规则3：上次盈利出场 → 接受
         return True
 
-    # 上次亏损出场 → 递增连续拒绝计数
-    sf["rejections"] = sf.get("rejections", 0) + 1
-
-    if sf["rejections"] >= 3:
+    # 上次亏损出场 → 连续拒绝计数（S51: 先比较后递增，对齐 turtle_core.SignalFilter.check_entry）
+    if sf.get("rejections", 0) >= 3:
         # 规则4：连续拒绝 ≥ 3 → 强制放行（不归零计数器）
         # 归零在 record_trade_result 中做（真正成交时）。
-        # 若 calc_shares 因现金不足返回 0，入场失败但计数器保持 ≥3，
-        # 下次信号继续放行，直到真正入场。
+        # 若入场因外部原因（现金不足/风险约束）未成交，计数器保持 ≥3，
+        # 后续每个信号都强制放行，直到真正成交。
         return True
 
+    sf["rejections"] = sf.get("rejections", 0) + 1
     # 规则3：拒绝本次入场
     return False
 
@@ -359,17 +363,18 @@ def calc_fade(state: dict) -> float:
     return tbl.get(n_pos, 0.5)
 
 
-def calc_shares(equity: float, n: float, price: float, max_cash: float | None = None,
+def calc_shares(equity: float, n: float, price: float,
                 fade: float = 1.0, weight_mult: float = 1.0) -> int:
-    """按 equity 计算 1% 风险预算股数。
+    """按 equity 计算 1% 风险预算股数（与回测 calc_position_size 同口径，无现金兜底）。
 
     equity : 账户总权益（sizing 基数，多笔入场共享同一基数）。
     n      : 当前 ATR(N)。
-    price  : 入场价（仅用于现金上限判断，不影响 sizing 公式）。
-    max_cash : 可选，本笔最多占用的现金。用于 cash < equity 时按
-               先到先得（配置顺序）兜底，避免现金不足时超买。None 表示不限制。
+    price  : 入场价（仅用于参数校验，不参与 sizing 公式）。
     fade   : 集中度衰减系数，默认 1.0（无衰减）。
     weight_mult : 品种权重倍率，默认 1.0（无偏置）。从 config.weighting.weight_multipliers 读取。
+
+    S51: 现金约束移除（对齐回测：信号日全量下单，T+1 由 broker 按真实现金执行）；
+    整手语义与回测 calc_position_size 一致（raw<1 手时返回 0，不再抬升到 1 手）。
     """
     if n is None or n <= 0 or price is None or price <= 0:
         return 0
@@ -380,12 +385,7 @@ def calc_shares(equity: float, n: float, price: float, max_cash: float | None = 
         risk_pct=RISK_PER_UNIT * fade * weight_mult,  # V6.2: 集中度衰减; S14: 权重倍率
         stop_mult=STOP_MULT,
     )
-    shares = max(MIN_UNIT, int(raw // MIN_UNIT) * MIN_UNIT)
-    # 现金上限兜底：cash 不足时按比例缩到可用现金买得起的整手数
-    if max_cash is not None and max_cash < shares * price:
-        lots = int(max_cash // (price * MIN_UNIT))
-        shares = max(0, lots * MIN_UNIT)
-    return shares
+    return max(0, int(raw // MIN_UNIT) * MIN_UNIT)
 
 
 def _check_risk_limits(
@@ -461,31 +461,50 @@ def record_trade_result(state: dict, sym: str, was_win: bool):
 # ════════════════════════════════════════════════════════════
 
 def _is_symbol_paused(state: dict, sym: str, today: date) -> bool:
-    """检查品种是否在暂停期内。"""
+    """检查品种是否在暂停期内。
+
+    S51: 边界对齐回测 next() 的解除判定（today >= until → 解除），
+    即暂停区间为 [today, until) 共 pause_days 天（此前 <= 多暂停 1 天）。
+    """
     paused_until = state.get("paused_until", {}).get(sym, "")
     if not paused_until:
         return False
-    return today <= date.fromisoformat(paused_until)
+    return today < date.fromisoformat(paused_until)
 
 
-def _check_5day_drawdown_pause(state: dict, today_equity: float) -> bool:
-    """检查5日滚动回撤是否触发全局暂停。返回 True 表示触发暂停。"""
+def _check_5day_drawdown_pause(state: dict, today_equity: float, today: date) -> bool:
+    """检查5日滚动回撤是否触发全局暂停。返回 True 表示触发暂停。
+
+    S51: 对齐回测 _check_5day_drawdown（turtle_trading.py:975-993）——触发时对
+    全部品种写入 5 个自然日的 paused_until 持续暂停（回测硬编码 5 天），
+    而不只是当天暂停；paused_until 由 entry 检查（_is_symbol_paused）消费。
+    """
     snapshots = state.get("equity_5day", [])
     if len(snapshots) >= 5:
-        peak_5d = max(s["equity"] for s in snapshots[-5:])
+        # S51: peak 用全部快照（最多 6 条），对齐回测 _equity_history 的 peak 窗口
+        peak_5d = max(s["equity"] for s in snapshots)
         if peak_5d > 0:
             dd = (peak_5d - today_equity) / peak_5d
             if dd >= MAX_5DAY_DRAWDOWN:
+                from datetime import timedelta
+                paused_date = today + timedelta(days=GLOBAL_PAUSE_DAYS)
+                state.setdefault("paused_until", {})
+                for sym in ETFS:
+                    state["paused_until"][sym] = paused_date.isoformat()
                 return True
     return False
 
 
 def _update_equity_snapshot(state: dict, today_str: str, equity: float):
-    """更新5日权益快照。"""
+    """更新5日权益快照。
+
+    S51: 保留最多 6 条（对齐回测 _equity_history 的 `len > 6 → pop(0)`），
+    peak 窗口与回测一致（此前 5 条导致 5 日回撤触发日差 1 天）。
+    """
     snapshots = state.get("equity_5day", [])
     snapshots.append({"date": today_str, "equity": equity})
-    if len(snapshots) > 5:
-        snapshots = snapshots[-5:]
+    if len(snapshots) > 6:
+        snapshots = snapshots[-6:]
     state["equity_5day"] = snapshots
 
 
@@ -548,7 +567,6 @@ def decide(state: dict, data_cache: dict, sig_cache: dict, today: date) -> dict:
         state["last_signal_date"] = today_str
 
     sizing_equity = market_equity(state, data_cache)
-    sim_cash = state["cash"]
 
     # ── 退出检查（仅记录信号，不自动执行）──
     exit_signals = []
@@ -576,7 +594,7 @@ def decide(state: dict, data_cache: dict, sig_cache: dict, today: date) -> dict:
                 "entry_price": pos["entry_price"], "exit_price": float(close),
             })
 
-    # ── 加仓检查（仅记录信号，不修改持仓；现金不足整单跳过，对齐回测 broker）──
+    # ── 加仓检查（仅记录信号，不修改持仓；S51: 无现金预检，对齐回测信号日全量下单）──
     add_actions = []
     exiting_symbols = {e["code"] for e in exit_signals}
     for pos in state["positions"]:
@@ -594,16 +612,13 @@ def decide(state: dict, data_cache: dict, sig_cache: dict, today: date) -> dict:
             shares = pos.get("shares_per_unit", pos["shares"])
             if shares <= 0:
                 continue
-            if sim_cash < shares * close:
-                continue
-            sim_cash -= shares * close
             add_actions.append({"symbol": sym, "shares": shares,
                                 "units": pos["units"] + 1, "price": close})
 
     # ── 5日回撤全局暂停检查 ──
     state["equity"] = market_equity(state, data_cache)
     _update_equity_snapshot(state, today_str, state["equity"])
-    global_paused = _check_5day_drawdown_pause(state, state["equity"])
+    global_paused = _check_5day_drawdown_pause(state, state["equity"], today)
 
     # ── 入场检查（暂停期不产生新入场）──
     entry_actions = []
@@ -624,14 +639,12 @@ def decide(state: dict, data_cache: dict, sig_cache: dict, today: date) -> dict:
                     continue
                 _fade = calc_fade(state)
                 _weight_mult = WEIGHT_MULTIPLIERS.get(sym, 1.0)
-                shares = calc_shares(sizing_equity, n, close, max_cash=sim_cash,
-                                     fade=_fade, weight_mult=_weight_mult)
+                shares = calc_shares(sizing_equity, n, close, fade=_fade, weight_mult=_weight_mult)
                 if shares <= 0:
                     continue
                 shares = _check_risk_limits(shares, n, close, sizing_equity, state, sym)
                 if shares <= 0:
                     continue
-                sim_cash -= shares * close
                 pos = {
                     "code": sym, "direction": "long", "entry_date": today_str,
                     "entry_price": float(close),   # 方案丙: 决策锚=信号日 close
@@ -740,6 +753,10 @@ def run():
                 print(line_fmt.format(sym, f"{pos['shares']}股", "加仓", "买入",
                        f"{add_info['shares']}股",
                        f"{add_info['price']:.3f}", "—", f"单位{add_info['units']}/{MAX_UNITS}"))
+                # S51: 预算软告警（不缩股；T+1 按实际资金执行，settle 记录现实）
+                if state["cash"] < add_info["shares"] * add_info["price"]:
+                    print(f"  [告警] {sym} 加仓预算不足 (需 {add_info['shares'] * add_info['price']:,.0f}，"
+                          f"可用 {state['cash']:,.0f})，T+1 按实际资金执行")
                 continue
 
             # 持有中
@@ -766,6 +783,10 @@ def run():
                        f"{en['shares']}股",
                        f"{en['entry_price']:.3f}",
                        f"{stop_low:.2f}" if stop_low else "—", ""))
+                # S51: 预算软告警（不缩股；T+1 按实际资金执行，settle 记录现实）
+                if state["cash"] < en["shares"] * en["entry_price"]:
+                    print(f"  [告警] {sym} 入场预算不足 (需 {en['shares'] * en['entry_price']:,.0f}，"
+                          f"可用 {state['cash']:,.0f})，T+1 按实际资金执行")
             else:
                 reason = "无信号"
                 if sig:
@@ -878,12 +899,21 @@ def _take_pending(state: dict, sym: str, today: date) -> dict | None:
 
     拍板1: settle 消费顺序 = pending 记录 → 现算派生(告警)。
     返回 {code, signal_date, anchor, n_at_entry, shares} 或 None。
+
+    S51: 交易日判定改用该品种 parquet 交易日历（np.busday_count 不含 A 股节假日，
+    长假期会误判过期——2019-02-01 信号 02-11 成交经春节被误丢，n_at_entry 现算漂移）。
     """
     pendings = [p for p in state.get("pending_entries", []) if p["code"] == sym]
     if not pendings:
         return None
     p = pendings[-1]
-    age = int(np.busday_count(str(p["signal_date"]), today.isoformat()))
+    df = get_data_for(sym)
+    if df is not None:
+        # 信号日 < d <= 成交日 的交易日数（标准节奏 T→T+1 为 1）
+        sub = df[(df["date"] > pd.Timestamp(p["signal_date"])) & (df["date"] <= pd.Timestamp(today))]
+        age = len(sub)
+    else:
+        age = int(np.busday_count(str(p["signal_date"]), today.isoformat()))
     if age > 2:
         state["pending_entries"] = [q for q in state.get("pending_entries", []) if q is not p]
         print(f"  [告警] {sym} 入场信号已过期({age}交易日>2)，丢弃 pending，按现算处理")
@@ -974,15 +1004,26 @@ def cmd_settle(state: dict, settle_str: str):
 
             # 加载数据（用于入场日高点种子）
             df = get_data_for(sym)
-            if df is None or len(df) < 100:
-                print(f"  [WARN] {sym} 无足够数据，无法入场")
-                continue
-            df = df[df["date"] <= pd.Timestamp(date.today())].reset_index(drop=True)
-            if len(df) < 100:
-                print(f"  [WARN] {sym} 截断后数据不足，无法入场")
-                continue
-            # 入场日高点（settle 于 T+1 晚间，末行即 T+1；数据未更新时退化为锚价）
-            fill_high = float(df["high"].iloc[-1])
+            if pending is not None:
+                # 拍板1: 有 pending 时锚/N 均来自信号日决策，数据仅用于入场日高点种子；
+                # S51: 数据不足（历史早期/新股）不拒单，fill_high 用成交价兜底
+                # （交易已发生，记录现实；seed_high = max(锚, 成交, 当日高点)）
+                if df is None or df.empty:
+                    fill_high = float(price)
+                else:
+                    sub = df[df["date"] <= pd.Timestamp(date.today())]
+                    fill_high = float(sub["high"].iloc[-1]) if len(sub) else float(price)
+            else:
+                # 现算派生（无 pending 的 off-signal settle）：ATR 需要完整窗口
+                if df is None or len(df) < 100:
+                    print(f"  [WARN] {sym} 无足够数据，无法入场")
+                    continue
+                df = df[df["date"] <= pd.Timestamp(date.today())].reset_index(drop=True)
+                if len(df) < 100:
+                    print(f"  [WARN] {sym} 截断后数据不足，无法入场")
+                    continue
+                # 入场日高点（settle 于 T+1 晚间，末行即 T+1；数据未更新时退化为锚价）
+                fill_high = float(df["high"].iloc[-1])
 
             # N：pending 优先（信号日 N，根治 #4/未决项#2 重算漂移），否则现算
             if pending is not None:
@@ -1002,7 +1043,7 @@ def cmd_settle(state: dict, settle_str: str):
                 if pending is not None:
                     _suggested = pending["shares"]
                 else:
-                    _suggested = calc_shares(sizing_equity, n, anchor, max_cash=state["cash"],
+                    _suggested = calc_shares(sizing_equity, n, anchor,
                                              fade=calc_fade(state), weight_mult=_weight_mult)
                     _suggested = _check_risk_limits(_suggested, n, anchor, sizing_equity, state, sym)
                 if shares > _suggested:
@@ -1010,7 +1051,7 @@ def cmd_settle(state: dict, settle_str: str):
             elif pending is not None:
                 shares = pending["shares"]
             else:
-                shares = calc_shares(sizing_equity, n, anchor, max_cash=state["cash"],
+                shares = calc_shares(sizing_equity, n, anchor,
                                      fade=calc_fade(state), weight_mult=_weight_mult)
                 if shares <= 0:
                     print(f"  [WARN] {sym} 可买股数为 0，无法入场")
@@ -1020,6 +1061,9 @@ def cmd_settle(state: dict, settle_str: str):
                 if shares <= 0:
                     print(f"  [WARN] {sym} 风控校验未通过，无法入场")
                     continue
+                # S51: 预算软告警（不缩股不拒单；交易已发生，记录现实）
+                if state["cash"] < shares * anchor:
+                    print(f"  [告警] {sym} 入场预算不足 (需 {shares * anchor:,.0f}，可用 {state['cash']:,.0f})，已按实际成交记录")
 
             # 未决项#3: 种子含入场日高点，避免漏计 T+1 大涨 → 利润保护系统性低估
             seed_high = max(float(anchor), float(price), fill_high)
@@ -1114,9 +1158,9 @@ def cmd_settle_half(state: dict, settle_str: str):
         state["cash"] += half_shares * exit_fill * (1 - COMMISSION - SLIPPAGE)
         pos["shares"] -= half_shares
         pos["half_closed"] = True
-        # B6修复: 缩减单位股数，对齐回测 reduce_shares（减半后后续加仓量同步减半，
-        # 取整到整手；此前减半后 shares_per_unit 不变，加仓量是回测的 2 倍）
-        pos["shares_per_unit"] = max(MIN_UNIT, (pos["shares_per_unit"] // 2) // MIN_UNIT * MIN_UNIT)
+        # B6修复: 缩减单位股数，对齐回测 reduce_shares（turtle_core.py:847，
+        # max(1, int(spu*0.5)) 无整手 floor；S51 修正此前整手 floor 导致后续加仓量偏差）
+        pos["shares_per_unit"] = max(1, pos["shares_per_unit"] // 2)
 
         state.setdefault("half_exit_events", []).append({
             "symbol": sym, "direction": "long",
@@ -1170,11 +1214,16 @@ def cmd_settle_add(state: dict, settle_str: str):
             print(f"  [WARN] {sym} 单位股数异常，无法加仓")
             continue
 
-        # B5修复: 现金不足整单拒绝（对齐回测 broker 行为），此前现金可为负
+        # B5修复: 现金不足整单拒绝（对齐回测 broker 行为），此前现金可为负。
+        # S51/拍板1: 显式 :shares 表示交易已发生 → 不拒单不缩股，仅告警；
+        # 未显式指定（现算单位股数）保留整单拒绝（真实结算时无成交现实兜底）
         cost = add_shares * price
         if state["cash"] < cost:
-            print(f"  [WARN] {sym} 现金不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，无法加仓")
-            continue
+            if user_shares is not None:
+                print(f"  [告警] {sym} 加仓预算不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，已按实际成交记录")
+            else:
+                print(f"  [WARN] {sym} 现金不足 (需 {cost:,.0f}，可用 {state['cash']:,.0f})，无法加仓")
+                continue
 
         old_shares = pos["shares"]
         pos["shares"] += add_shares

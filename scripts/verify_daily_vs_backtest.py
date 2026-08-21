@@ -47,11 +47,15 @@ class _FakeDate(_real_date):
 
 
 def _rolling_atr_pct(n_series: pd.Series, window: int = 252) -> pd.Series:
-    """ATR 百分位(min-max 归一化)滚动序列，对齐 compute_signals 的 atr_pct_252。"""
+    """ATR 百分位(min-max 归一化)滚动序列，对齐 compute_signals 的 atr_pct_252。
+
+    S51: 窗口 253 根（idx-window .. idx），对齐回测 _check_entry 的
+    n_series.iloc[max(0, idx-252):idx+1]；此前 252 根在边界案例与回测差 1 根。
+    """
     out = pd.Series(np.nan, index=n_series.index, dtype=float)
     vals = n_series.values
     for i in range(window, len(vals)):
-        w = vals[i - window + 1: i + 1]
+        w = vals[i - window: i + 1]
         n_min, n_max = np.nanmin(w), np.nanmax(w)
         if n_max > n_min and not np.isnan(vals[i]):
             out.iloc[i] = (vals[i] - n_min) / (n_max - n_min)
